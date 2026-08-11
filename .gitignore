@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+backend/aegis.db
+backend/aegis.db-shm
+backend/aegis.db-wal
+.venv/
+venv/
+.pytest_cache/
+docs/benchmark-results.json
+~$*
+*.tmp
