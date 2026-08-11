@@ -1,239 +1,289 @@
 # Aegis — User Guide
 
-*The governance control plane for financial AI agents. This guide is written for the person demoing it — everything on screen, what it does, and why it matters.*
+*The governance control plane for financial AI agents. This guide is written for the person demoing it: everything on screen, what it does, and why it matters.*
 
 ---
 
 ## 1. Start it
 
 ```bash
-cd backend
-python -m uvicorn main:app --host 127.0.0.1 --port 8000
+pip install -r requirements.txt
+run.bat
 ```
 
-Or just double-click / run `run.bat` from the project root. Open **http://127.0.0.1:8000**.
+Or from the project root: `cd backend && python -m uvicorn main:app --host 127.0.0.1 --port 8000`. Open **http://127.0.0.1:8000**.
 
-One process. No database server, no Redis, no external services — SQLite (WAL mode) sits in `backend/aegis.db`.
+One process. No database server, no Redis, no external services, and no CDN: Tailwind, Chart.js and both font families are served from `frontend/vendor/`, so the console looks identical with the wifi unplugged. State lives in `backend/aegis.db` (SQLite, WAL mode).
+
+**Sign in.** The console opens on a sign-in card. Pick a persona and the demo password fills itself in:
+
+| Persona | Username / password | Can do | Cannot do |
+|---|---|---|---|
+| Fleet operator | `ops` / `ops123` | Emergency stop, revoke, quarantine, run scenarios, reset | Edit policy or caps, approve payments |
+| Risk and controls officer | `risk` / `risk123` | Author policy, set caps and thresholds, simulate a change | Approve an individual payment |
+| Finance approver | `approver` / `approve123` | Approve or reject held payments | Policy, caps, emergency stop |
+| Agent owner | `owner` / `owner123` | Register agents, propose permission changes | Activate their own proposal, set caps |
+| Auditor | `auditor` / `audit123` | Read, verify, export | Mutate anything at all |
+| Break-glass admin | `admin` / `aegis123` | Everything, and every action is recorded under their name | — |
+
+The role matrix is enforced on the server. The UI disables the buttons a role cannot use; the 403 behind them is the actual control.
+
+For anything beyond a local demo, set `AEGIS_SECRET` in the environment before starting. It is the pepper for token hashes, password hashes and offline-grant signatures, and the server prints a warning while the development default is in use.
 
 ---
 
 ## 2. The mental model (say this first, in 20 seconds)
 
-Six AI agents (billpay, treasury, payroll, FX, procurement, plus a heartbeat/benchmark agent) each want to move money. None of them talk to a real bank API directly — **every single action they take is a POST request to Aegis first.** Aegis runs it through six ordered checks and returns **ALLOW**, **DENY**, or **HOLD** in under a millisecond. Every outcome — good or bad — is written to a tamper-evident log and pushed live to this dashboard over WebSocket.
+Six AI agents (billpay, treasury, payroll, FX, procurement, plus a heartbeat/benchmark agent) each want to move money. None of them talk to a real bank API directly. **Every single action they take is an authenticated POST to Aegis first.** Aegis runs it through an ordered pipeline and returns **ALLOW**, **DENY**, or **HOLD** in about half a millisecond. Every outcome, good or bad, is written to a tamper-evident log and pushed live to this dashboard over WebSocket.
 
-That's the whole idea: **enforcement, not observation.** A bad payment never executes in the first place; it's not caught after the fact.
+That is the whole idea: **enforcement, not observation.** A bad payment never executes; it is not caught afterwards.
+
+Two things make that claim real rather than rhetorical. An allowed payment **moves a balance** you can watch on screen, and a denied one does not. And each agent's identity comes from **its own bearer token**, so an agent cannot borrow another agent's authority by putting a different name in the request body.
 
 ---
 
 ## 3. The enforcement pipeline (what happens on every action)
 
-Every request to `POST /v1/agent/action` runs through this exact order, and stops at the first failure (fail-closed):
+Every request to `POST /v1/agent/action` runs this exact order and stops at the first failure (fail-closed):
 
 | # | Check | What it means | On failure |
 |---|-------|----------------|------------|
+| 0 | **Authentication** | Which agent is this, according to its bearer token? The `agent_id` in the body is discarded. | `401`, recorded as an auth failure |
 | 1 | **Kill-switch** | Is the whole fleet emergency-stopped? | DENY `Fleet emergency-stopped` |
-| 2 | **Revocation** | Is this specific agent revoked? | DENY `Agent '...' is revoked` |
-| 3 | **Identity** | Does this agent even have a policy? | DENY `Unknown agent (default-deny)` |
-| 4 | **Policy** | Is this action allowed, and do amount / merchant category / counterparty / time window / separation-of-duties all check out? | DENY with the specific rule that failed |
-| 5 | **Spend & velocity** | Does this stay under per-transaction, per-agent-daily, per-fleet-daily, and rolling-velocity limits? | DENY `cap exceeded` / `velocity exceeded` |
-| 6 | **Risk score** | Weighted 0–100 score (see §7). If ≥ threshold, don't execute — hold for a human. | HOLD, added to the approval queue |
-| — | **Execute** | All checks passed — budget is reserved, decision is ALLOW | — |
+| 2 | **Revocation** | Is this specific agent revoked or quarantined? | DENY `Agent '...' is revoked` |
+| 3 | **Identity** | Does this agent have an active policy? | DENY `Unknown agent (default-deny)` |
+| 4 | **FX normalization** | Convert the amount to USD, because every cap is denominated in USD. A currency with no known rate is denied, never guessed. | DENY `No FX rate for '...', failing closed` |
+| 5 | **Policy** | Is this action allowed, and do amount, merchant category, counterparty, time window and separation of duties all check out? | DENY with the specific rule that failed |
+| 6 | **Spend and velocity** | Under the per-transaction, per-agent-daily, **per-merchant-category-daily**, and per-fleet-daily ceilings, and inside the rolling velocity window? | DENY `cap exceeded` / `velocity exceeded` |
+| 7 | **Risk score** | Weighted 0 to 100 score (see §7). At or above the threshold, do not execute: hold for a human. | HOLD, added to the approval queue |
+| — | **Execute** | Everything passed. Budget is reserved, the ledger moves, the decision is ALLOW. | — |
 
-Every outcome, whatever it is, gets appended to the audit chain and broadcast to every open dashboard tab in real time. One lock serializes the whole pipeline per decision, so two agents can't race past a cap simultaneously.
+Two properties are worth saying out loud:
+
+- **Velocity counts attempts, not just successes.** A denied probe consumes budget, so reconnaissance is neither free nor invisible.
+- **Approving a held payment re-runs steps 1 through 6.** Operator approval is a vote on risk, not an override of enforcement. If the fleet was stopped, the agent was revoked, or the cap filled up while the payment sat in the queue, the approval is refused and the refusal is recorded with the reason.
+
+Every outcome is appended to the audit chain and broadcast to every open dashboard tab. One lock serializes each decision, so two agents cannot race past a cap.
 
 ---
 
-## 4. The six agents (what's already loaded)
+## 4. The six agents (what is already loaded)
 
-| Agent | Action it takes | Per-txn cap | Daily cap | Notes |
-|---|---|---|---|---|
-| **billpay-agent** | `payment.send` | $5,000 | $50,000 | Only to allow-listed counterparties (ConEd, Verizon, AWS, Slack, Datadog), only utilities/telecom/saas MCCs, velocity ≤ 20/60s |
-| **treasury-agent** | `transfer.internal` | $250,000 | $2,000,000 | Only to ops/reserve/payroll internal accounts |
-| **payroll-agent** | `payment.send` | $25,000 | $750,000 | Only `payroll` MCC |
-| **fx-agent** | `fx.trade` | $100,000 | $1,000,000 | No counterparty restriction |
-| **procurement-agent** | `payee.create` + `payment.send` | $15,000 | $100,000 | Can onboard vendors **and** pay them — but is barred from `payment.approve` (separation of duties, see §6) |
-| **heartbeat-agent** | `noop.ping` | none | none | Zero-value pings, exists purely to benchmark full-pipeline latency with no caps in the way |
+| Agent | Action | Per-txn cap | Daily cap | Per-category ceilings | Notes |
+|---|---|---|---|---|---|
+| **billpay-agent** | `payment.send` | $5,000 | $50,000 | utilities $20k · telecom $15k · saas $25k | Allow-listed counterparties only (ConEd, Verizon, AWS, Slack, Datadog), velocity 20/60s |
+| **treasury-agent** | `transfer.internal` | $250,000 | $2,000,000 | — | Only to ops / reserve / payroll internal accounts |
+| **payroll-agent** | `payment.send` | $25,000 | $750,000 | payroll $750k | Only the `payroll` category |
+| **fx-agent** | `fx.trade` | $100,000 | $1,000,000 | — | No counterparty restriction |
+| **procurement-agent** | `payee.create` + `payment.send` | $15,000 | $100,000 | saas / hardware / services $40k each | Onboards vendors and pays them, barred from `payment.approve` (see §6) |
+| **heartbeat-agent** | `noop.ping` | none | none | — | Zero-value pings, exists to benchmark the full pipeline with no caps in the way |
 
-The fleet-wide cap across all agents combined is **$3,000,000/day** (adjustable live — see §9).
+Fleet-wide cap across all agents: **$3,000,000/day**, editable live.
+
+Each agent has its own bearer token, issued at first startup and written to `backend/agent_tokens.json` for the local scripts. That file is gitignored; in production the token arrives through the platform's secret distribution.
 
 ---
 
 ## 5. The dashboard, section by section
 
 ### Header
-- **Aegis title + live dot** — green pulsing dot + "live" = WebSocket connected. Gray + "reconnecting…" = it dropped and is retrying every 1.2s.
-- **🔴 EMERGENCY STOP** (top right) — see §8.
+- **Live dot** — green and "live" means the WebSocket is connected. It reconnects on its own every 1.2s.
+- **Who you are** — display name and role. Sign out is next to it.
+- **EMERGENCY STOP** — see §8.
 
-### KPI row (top)
-- **Allowed** — running count of every ALLOW since the process started.
-- **Denied** — running count of every DENY.
-- **Held (approval)** — running count of everything that ever went to HOLD (not just currently-pending — cumulative).
-- **Fleet spend today** — total $ allowed across all agents today, with a progress bar against the $3M fleet cap and the exact percentage.
+### Run on stage (toolbar)
+Five scenario buttons and a reset. They run the same traffic as the command-line scripts, in-process, streaming to the feed. The stage needs no terminal.
 
-### Agent fleet & permissions (left column)
-One card per agent, showing:
-- Name + actions it's allowed to take + any separation-of-duties conflict (⛔ SoD tag)
-- A spend bar: blue under 70% of daily cap, amber 70–90%, red above 90%
-- **Revoke / Restore button** — see §8.2. A revoked agent's card dims and shows a red `REVOKED` tag.
+- **Normal fleet** — routine traffic, ending in one large transfer that is held.
+- **Rogue agent** — a compromised bill-pay agent tries eight different ways to move money.
+- **Risk laundering** — the $1 warm-up attack, which used to work.
+- **Currency confusion** — 5,000 KWD against a $5,000 ceiling.
+- **Benchmark** — 500 governed decisions with p50/p95/p99.
+- **Reset demo state** — truncates decisions, spend, holds, incidents, balances and the chain, and restores opening balances. Agents, tokens and policies survive. Run it before you present.
 
-### Daily spend vs cap (per agent) — bar chart
-Blue bars = spent today, dark bars = the daily cap, one pair per agent that has a cap. Updates every second. Good for spotting at a glance which agent is closest to its ceiling.
+### KPI row
+Allowed, Denied, Held, and fleet spend today against the $3M cap with a percentage.
 
-### Live action feed (right column)
-Every decision, newest at top, capped at 200 rows in the DOM. Each row shows:
-```
-[OUTCOME]  agent_id   action   $amount   reason   r<risk_score> · <latency>ms
-```
-- **ALLOW** = green left border, green badge
-- **DENY** = red left border, red badge
-- **HOLD** = amber left border, amber badge
-
-This is pushed instantly over WebSocket the moment a decision happens — it's not polling. It's the fastest way to *see* the enforcement pipeline working.
+### Open incidents
+Appears only when something is wrong. A burst of denials from one agent opens an incident and, by default, **auto-quarantines that agent** without anyone clicking anything. Acknowledge and Close are here.
 
 ### Human-in-the-loop approvals
-Anything held at step 6 lands here as a card: `risk NN · agent · action · $amount → counterparty`, with **Approve** / **Reject** buttons.
-- **Approve** — executes the action now (reserves budget, records counterparty), logs it as ALLOW with reason `Approved by operator (was held, risk NN)`.
-- **Reject** — the action never executes, logs as DENY with reason `Rejected by operator (was held, risk NN)`.
-Empty state: "No actions awaiting approval."
+Anything held lands here with its risk factors and a countdown. A hold escalates at half the timeout and **auto-denies** at the timeout, both recorded in the chain, so nothing sits in the queue forever. Approve and Reject are visible to everyone and only work for the approver role.
+
+### Agent fleet and per-agent permissions
+One card per agent: allowed actions, separation-of-duties conflicts, the daily spend bar (neutral under 70%, amber above 70%, red above 90%), the per-category ceilings and how much of each is used, and Revoke / Restore. Revoking asks for a reason, which goes into the audit chain.
+
+### Live action feed
+Every decision, newest first, streamed over the WebSocket. **Click any row** to open the decision trace (§5.1). Nothing in a row is rendered as markup: agent-supplied text is inserted as text, so a payload in an agent field is displayed, never executed.
+
+### Decision trace (the drawer)
+The single most persuasive ten seconds in the product. Click a DENY row and you see every control that ran, in order, with PASS or FAIL, the exact detail for each one, and the note that anything after the first failure never ran. The array behind it has been computed on every decision since day one; until now it was displayed nowhere.
+
+### Account balances
+Internal accounts, then the external stubs money went to. An ALLOW debits one and credits the other in a single double-entry transaction referencing the audit sequence that authorized it. A DENY moves nothing. This is the difference between "we would have blocked it" and "the balance did not move".
 
 ### Tamper-evident audit log
-The last 12 records (most recent first): seq #, agent, action, amount, outcome badge, and the first 12 characters of that record's hash.
-- **Verify integrity** button — recomputes the entire hash chain from what's actually stored on disk and reports either `✓ Integrity verified — all N records verified` or `✗ TAMPER DETECTED — content hash mismatch at seq NN`.
-- **Simulate tamper** button — demo-only: silently corrupts the *amount* field of the most recent ALLOW record directly in the database, without recomputing its hash. This is what an attacker covering their tracks would try to do. It doesn't announce itself in the UI — you have to click Verify to catch it.
+The recent chain, filterable by event type: agent decisions, operator control actions, policy and config changes, approvals, sign-ins, incidents. Each row shows the actor (`operator:ops`, `agent:billpay-agent`, `system:incident-engine`), so "who did this" is a filter, not an inference.
 
-### Governance policy config (bottom)
-Three live-editable fields + one button:
-- **Fleet daily cap ($)** — the ceiling from the KPI row's spend bar.
-- **Risk threshold (HOLD ≥)** — the score at which step 6 escalates to a human instead of auto-allowing. Default **75**.
-- **Human-in-the-loop enabled** — checkbox. If unchecked, step 6 is skipped entirely — high-risk actions auto-allow instead of holding. (Good for showing what happens *without* the safety net.)
-- **Apply live** — pushes the change immediately. No restart, no redeploy. The very next agent action uses the new numbers.
+- **Verify integrity** — recomputes the whole chain from disk.
+- **Checkpoint chain** — freezes the current head as a published root hash.
+- **Export JSON / CSV** — downloads a filtered extract with the verification result and chain head embedded. This is the artifact the auditor persona takes away.
+- **Simulate tamper** — demo only, and only while demo mode is on.
+
+### Governance config
+Fleet daily cap, risk threshold, hold timeout, denials before quarantine, and the human-in-the-loop toggle. Apply live takes effect on the next action, and the before and after values are written to the chain.
+
+### Per-agent policy editor
+Pick an agent, edit its policy as JSON, and:
+
+- **Simulate against last 7 days** — replays recorded traffic against the candidate and reports the delta *before* activation: "3 would change outcome; 2 previously-allowed actions would be denied and 1 held, totalling 8,000 USD", with examples and the caveats of the replay.
+- **Save and activate** — writes a new version. Structurally broken policies are rejected on write: a duplicate rule, a malformed time window, a rule ceiling above the agent cap, a counterparty on both lists, or a policy holding both sides of a separation-of-duties pair.
+- **Propose for approval** — an agent owner stores a version without activating it. A risk officer activates it, and **never the person who authored it**.
+- **Roll back to selected** — activate any prior version.
 
 ---
 
-## 6. Policy model — what's actually being enforced
+## 6. Policy model — what is actually being enforced
 
-Each agent's policy (`backend/policy_engine.py` + the seed in `backend/seed.py`) is declarative JSON-like config with:
+Each agent's policy is declarative config with:
+
 - **`max_amount`** — hard per-transaction ceiling on top of the cap
-- **`mcc_allowlist`** — which merchant category codes it may pay into
-- **`counterparty_allowlist`** — which named recipients it may pay
-- **`time_window`** — hours of day it's allowed to act
-- **`velocity`** — max N actions per M seconds (defends against "many small payments" drain attacks)
-- **`caps.per_txn` / `caps.daily`** — the two spend ceilings
+- **`mcc_allowlist`** — which merchant categories it may pay into
+- **`counterparty_allowlist` / `counterparty_denylist`** — named recipients
+- **`time_window`** — hours of day it may act, `HH:MM-HH:MM` local. A window that does not parse is a **failed** check, not a skipped one
+- **`velocity`** — max N attempts per M seconds
+- **`caps.per_txn` / `caps.daily` / `caps.per_mcc`** — the spend ceilings, all compared in USD
 
-**Separation of duties (SoD):** a global conflict matrix. procurement-agent can `payee.create` (onboard a new vendor), so it is explicitly barred from `payment.approve` — no single agent can both create a payee and approve paying that same payee. This is a structural guarantee, not a monitored one.
+**Separation of duties, in two places.** Between agents: procurement-agent can `payee.create`, so it is barred from `payment.approve`, and a policy that tried to hold both is rejected when it is saved. Between humans: the person who authors a policy cannot activate it, and the person who authors the policy governing an agent cannot release that agent's held payments.
 
-**Default-deny:** if an agent isn't in the policy set at all, or asks for an action it was never granted, it's denied automatically — nothing is implicitly allowed.
+**Default-deny:** an agent not in the policy set, or asking for an action it was never granted, is denied. Nothing is implicitly allowed.
 
 ---
 
 ## 7. Risk scoring — how HOLD gets decided
 
-`backend/risk.py` computes a transparent 0–100 score from independent factors (never a black box — every factor and its point value is shown in the feed's reason text):
+`backend/risk.py` computes a transparent 0 to 100 score. Every factor and its point value is visible in the decision trace.
 
 | Factor | Points | Trigger |
 |---|---|---|
-| Amount ratio | 0–45 | scaled by how close the amount is to that agent's per-txn cap |
-| Large transfer | +15 | absolute amount ≥ $200,000 |
-| Novel counterparty | +25 | first payment to this counterparty in the session |
-| Velocity pressure | 0–20 | scaled by how much of the rolling velocity budget is used |
-| High-risk MCC | +20 | merchant category is gambling / crypto / wire_intl / cash_advance / money_transfer |
+| Amount ratio | 0-45 | how close the USD amount is to that agent's per-txn cap |
+| Large transfer | +15 | at or above $200,000 |
+| Novel counterparty | +25 | the relationship is not yet established (see below) |
+| Velocity pressure | 0-20 | how much of the rolling velocity budget is used |
+| High-risk category | +20 | gambling / crypto / wire_intl / cash_advance / money_transfer |
 | Off-hours | +10 | local time before 6am or after 8pm |
 
-Score ≥ **risk_threshold** (default 75) → HOLD, even if every policy and cap check passed cleanly. This is the "large but legitimate-looking transfer" case — nothing is technically wrong with it, but it's unusual enough to want a human's eyes on it.
+**"Established" means three things at once:** at least 3 prior payments, at least $5,000 of prior volume, and a relationship at least 24 hours old. All three are configurable and all three are read from durable history. This is what closes the laundering attack: a $1 warm-up payment used to shed the novelty penalty and turn an identical $248,000 transfer from HOLD into ALLOW in two requests. Now it does not.
+
+Score at or above the threshold (default 75) means HOLD even when every policy and cap check passed. That is the "large but legitimate-looking transfer" case.
 
 ---
 
-## 8. The controls you'll actually click in a demo
+## 8. The controls you will actually click
 
-### 8.1 🔴 EMERGENCY STOP / Resume fleet
-- Click **EMERGENCY STOP** → a red banner appears ("FLEET EMERGENCY-STOPPED — all agent actions are being denied"), the header glows red, and the button is replaced by a green **Resume fleet** button. The header also shows the exact flip latency: `halted · server flip 0.0122ms · round-trip 17.1ms` — server flip is how long the actual state change took; round-trip includes your network hop.
-- From this instant, **every** action from **every** agent is denied at check #1, before policy/spend/risk are even evaluated.
-- Click **Resume fleet** to lift it — agents immediately resume normal enforcement.
-- **What to say:** "One button, and the entire fleet stops touching money — not just one agent, all of them, in about a hundredth of a millisecond."
+### 8.1 EMERGENCY STOP / Resume fleet
+Click it and a confirmation appears asking **why**. The reason is mandatory and lands in the audit chain, because "who stopped the fleet and why" is the first question in the post-incident review. Once confirmed: red banner naming the operator and the reason, header glows red, and the header shows the exact flip latency.
 
-### 8.2 Revoke / Restore (per agent card)
-- Same idea as emergency stop, but scoped to **one agent**. Click **Revoke** on, say, `billpay-agent` — its card dims, gets a `REVOKED` tag, and every subsequent billpay-agent action is denied at check #2 — while treasury, payroll, FX, and procurement keep operating normally.
-- Click **Restore** to bring it back.
-- **What to say:** "This is surgical containment — you don't have to kill the whole fleet to deal with one compromised agent."
+From that instant every action from every agent is denied at check 1, **including any payment already sitting in the approval queue**. Say that part out loud: it is the defect this build fixed, and a judge will test it.
 
-### 8.3 Approve / Reject (HOLD queue)
-- Only appears when something is actually pending. Approve executes it now; Reject kills it permanently. Either way it's logged.
-- **What to say:** "The system doesn't auto-allow a big, unusual transfer just because it's technically within policy — it stops and asks."
+The halt survives a restart. A crash loop is not a way around the kill switch.
 
-### 8.4 Simulate tamper → Verify integrity
-- Click **Simulate tamper** — nothing visibly changes except a gray status line. This is the point: **a real attacker covering their tracks wouldn't announce it either.**
-- Click **Verify integrity** — now it turns red: `✗ TAMPER DETECTED — content hash mismatch at seq NN (record was altered)`. It names the *exact* record.
-- **What to say:** "This is a hash chain — every record's hash depends on the one before it. Change one number in the database directly, bypassing the API, and the chain breaks at exactly that point. You can't quietly edit history."
-- **To reset for a second demo pass:** the tamper only corrupts the *amount* field (adds exactly 999,999 to it) without touching the hash — you can manually fix it via SQLite if you need a clean re-run, or just restart the process (`aegis.db` is source of truth; a fresh run also works if you don't need history preserved). Simplest: restart the server before you demo tamper a second time.
+### 8.2 Revoke / Restore
+Surgical containment for one agent, with a reason. Everything else keeps running. The incident engine can also do this on its own: watch the rogue scenario quarantine billpay-agent without anyone clicking.
 
-### 8.5 Apply live (config panel)
-- Change the risk threshold to something extreme (e.g. 0) and click **Apply live**, then run `agents/fleet.py` again — suddenly almost everything gets held. Or push the fleet daily cap way down and watch agents start hitting DENY on cap.
-- **What to say:** "No redeploy. A risk officer changes a number, hits save, and it's binding on the very next action."
+### 8.3 Approve / Reject
+Sign in as `approver`. Approving re-runs every gate and shows the full re-checked trace in the response. Try it while the fleet is stopped: the approval is refused, with the reason, and the refusal is in the chain.
+
+### 8.4 Simulate tamper, then Verify integrity
+Click **Simulate tamper**: the altered row is highlighted in the table immediately, and the amount visibly changes. Then **Verify integrity** turns red and names the exact sequence number.
+
+Be precise about what this proves. A hash chain detects a lazy edit made directly against the database. It does not by itself stop an insider who can rewrite every subsequent hash. That is what **Checkpoint chain** starts to address, and signed and externally anchored checkpoints are the named production step in `TODOS.md`. Claiming more than that is the kind of thing a good judge catches.
+
+To reset the demo, click **Reset demo state**.
+
+### 8.5 Apply live, and simulate first
+Drop the risk threshold to 40 and apply, then run the fleet scenario and watch the hold queue fill. Better: open the policy editor, halve a cap, and click **Simulate against last 7 days** before saving. "This change would have denied 2 payments totalling $8,000" is a sentence a risk officer has never been able to say before pressing save.
 
 ---
 
-## 9. Command-line demo scripts (run these in a second terminal, dashboard open)
+## 9. Command-line scripts (optional now; the console runs everything)
 
 ```bash
-# 1. Normal fleet traffic — mostly ALLOW, one borderline HOLD (risk ~88-98)
-python agents/fleet.py
-
-# 2. The attack — billpay-agent, now "compromised", tries 5 different attacks:
-#    over-cap drain, unlisted counterparty, high-risk MCC, privilege escalation
-#    (tries payment.approve, which it was never granted), and a 30-payment
-#    velocity burst. Every attack is stopped by a DIFFERENT control.
-python agents/rogue.py
-
-# 3. Latency/throughput benchmark — writes docs/benchmark-results.json
-python agents/benchmark.py
-
-# 4. Enforcement correctness test suite (17 tests)
-python -m pytest tests/ -v
+python agents/fleet.py        # normal ops, one HOLD for approval
+python agents/rogue.py        # eight attack classes, each blocked by a different control
+python agents/benchmark.py    # latency and throughput, writes docs/benchmark-results.json
+python -m pytest tests/ -q    # the full suite, including the adversarial probes
 ```
 
-**Recommended demo order:** `fleet.py` (show it working normally) → point at the live feed and KPI row → `rogue.py` (show every attack class blocked, watch Denied count climb) → click **EMERGENCY STOP** live → click **Simulate tamper** + **Verify integrity** → wrap with `agents/benchmark.py` numbers if you want the performance flex.
+The scripts read their bearer tokens from `backend/agent_tokens.json`. They still matter as proof that the gateway is a real network boundary rather than a function call inside a page.
+
+**Recommended demo order:** Reset → Normal fleet → click a DENY row to open the trace → Rogue agent (watch the incident open and quarantine) → Risk laundering → EMERGENCY STOP with a reason → try to approve the held payment and watch it refused → Simulate tamper + Verify integrity → Export → policy simulation if there is time.
 
 ---
 
-## 10. Numbers to have ready (measured, not estimated)
+## 10. Numbers to have ready
 
-- **p50 0.59 ms / p95 0.93 ms / p99 1.16 ms** — full-pipeline enforcement overhead per action, including the durable audit write
-- **~1,700 decisions/sec** — single engine, single process
-- **~0.01 ms** — server-side emergency-stop flip latency
-- **17 / 17** — automated enforcement tests passing (`pytest tests/`)
-- **5 / 5** — distinct attack classes in `rogue.py`, each blocked by a different control (cap, allowlist, MCC, privilege/default-deny, velocity)
+- **p50 about 0.7 ms** full-pipeline enforcement overhead per action, including FX normalization, the durable audit write and the ledger posting. Run the Benchmark button for live p50/p95/p99.
+- **About 0.01 ms** server-side emergency-stop flip.
+- **89 automated tests**, including an adversarial suite that replays twelve demonstrated enforcement bypasses, two audit defects and four state-durability defects and asserts each one is closed.
+- **8 attack classes** in the rogue scenario, each stopped by a different control.
 
-All reproducible live: `python agents/benchmark.py` and `python -m pytest tests/ -v`.
+Everything is reproducible live from the console.
 
 ---
 
-## 11. API surface (if a judge asks "is this really an API, or just a UI?")
+## 11. API surface
+
+Every admin endpoint requires an operator session and the right role. Every agent endpoint requires the agent's bearer token.
 
 | Endpoint | Method | Purpose |
 |---|---|---|
-| `/v1/agent/action` | POST | **The gateway.** Every agent action goes here. |
-| `/admin/state` | GET | Full dashboard state snapshot (agents, control, config, spend, counts, pending) |
-| `/admin/policy/{agent_id}` | GET/PUT | Read or replace an agent's full policy |
-| `/admin/config` | PUT | Update fleet cap / risk threshold / HITL toggle |
-| `/admin/emergency-stop` | POST | Fleet-wide halt |
-| `/admin/resume` | POST | Lift the halt |
-| `/admin/agent/{id}/revoke` | POST | Revoke one agent |
-| `/admin/agent/{id}/restore` | POST | Restore one agent |
-| `/admin/pending` | GET | List HOLD queue |
-| `/admin/pending/{seq}/approve` | POST | Approve a held action |
-| `/admin/pending/{seq}/reject` | POST | Reject a held action |
-| `/audit` | GET | Recent audit records (`?limit=N&outcome=ALLOW\|DENY\|HOLD`) |
-| `/audit/verify` | GET | Recompute and verify the full hash chain |
-| `/admin/audit/tamper` | POST | Demo-only: corrupt the latest ALLOW record |
-| `/ws` | WebSocket | Live decision + control-event stream |
-
-Every admin/control mutation broadcasts a WebSocket event, which is why every open dashboard tab updates instantly and in sync.
+| `/auth/login`, `/auth/logout`, `/auth/me` | POST/GET | Operator session |
+| `/auth/personas` | GET | The role matrix |
+| `/v1/health` | GET | Liveness, so an agent can detect a PEP outage and fail closed |
+| `/v1/agent/action` | POST | **The gateway.** Identity comes from the token |
+| `/v1/decision/{seq}` | GET | The per-control trace for one decision |
+| `/v1/agent/offline-grant` | GET | The agent's current signed offline envelope, if any |
+| `/v1/agent/reconcile` | POST | Actions taken during a PEP outage, reconciled into the chain |
+| `/admin/state`, `/admin/metrics` | GET | Dashboard snapshot; decisions/s, latency percentiles, queue depth, cap utilization, auth failures |
+| `/admin/policy/{id}` | GET/PUT | Read or activate a policy |
+| `/admin/policy/{id}/propose` | POST | Store a version without activating it |
+| `/admin/policy/{id}/versions` | GET | Version history |
+| `/admin/policy/{id}/activate/{v}`, `/rollback/{v}` | POST | Dual-controlled activation, rollback |
+| `/admin/policy/{id}/simulate` | POST | What-if replay against recorded traffic |
+| `/admin/config` | PUT | Fleet cap, risk threshold, hold timeout, quarantine threshold, HITL |
+| `/admin/emergency-stop`, `/admin/resume` | POST | Fleet halt and release, reason required |
+| `/admin/agent/{id}/revoke`, `/restore` | POST | Per-agent containment |
+| `/admin/agent/{id}/offline-grant` | POST | Issue a signed offline envelope |
+| `/admin/pending`, `/{seq}/approve`, `/{seq}/reject` | GET/POST | The approval queue |
+| `/admin/incidents`, `/{id}/acknowledge`, `/{id}/close` | GET/POST | Incident lifecycle |
+| `/admin/accounts`, `/admin/ledger` | GET | Balances and entries |
+| `/audit` | GET | Recent records, filterable by outcome and event type |
+| `/audit/verify`, `/audit/checkpoint`, `/audit/checkpoints` | GET/POST | Chain integrity |
+| `/audit/export` | GET | `?format=csv\|json&from&to&agent&outcome&event_type` |
+| `/admin/demo/scenarios`, `/run`, `/reset` | GET/POST | In-console demo control |
+| `/admin/audit/tamper` | POST | Demo only, and only while demo mode is on |
+| `/ws` | WebSocket | Live stream. Requires a session |
 
 ---
 
-## 12. Quick troubleshooting
+## 12. The three questions judges ask
 
-- **Dashboard shows "reconnecting…"** — server isn't running or crashed; restart `run.bat`. The frontend retries the WebSocket every 1.2s on its own, no page reload needed once the server's back.
-- **Want a truly clean slate** — stop the server, delete `backend/aegis.db*` (the `.db`, `-shm`, `-wal` files), restart. It reseeds the six agents automatically on an empty store.
-- **Tamper demo won't clear** — restart the server (simplest) rather than trying to hand-edit the DB back; see §8.4.
-- **Port 8000 already in use** — something else (maybe a previous run) is still bound; stop it or run uvicorn with `--port 8001` and open that instead.
+**"What happens when Aegis itself is down?"**
+Agents fail **closed**. The SDK checks `/v1/health` and denies locally if the PEP is unreachable, because a governance layer that fails open is not one. Because a hard fail-closed rail turns a PEP outage into a payments outage, an operator can pre-issue a **signed offline grant**: a small, time-boxed envelope bounded on amount, count and action set that an agent may spend inside during an outage. The agent cannot mint or widen one, and every action taken under it is reconciled into the audit chain when the PEP returns. Anything outside the envelope is recorded as a breach.
+
+**"What stops an insider rewriting the audit log?"**
+Hash chaining detects an edit made directly against the database and localizes it to the record. It does not by itself stop someone who can recompute every subsequent hash. Checkpoints freeze a root hash; signing them with a key the database writer does not hold, and publishing them externally, is the named next step. Say the limit out loud, then say the fix.
+
+**"Is this real, or a scoreboard?"**
+Money moves. An ALLOW posts a double-entry ledger entry and the balances on screen change; a DENY leaves them where they are. Settlement against a real rail is behind the `RailAdapter` seam with a mock core bank in place, and that is a roadmap item rather than a claim.
+
+---
+
+## 13. Quick troubleshooting
+
+- **"reconnecting"** — the server is down or you are signed out. The WebSocket requires a session; sign in again.
+- **Clean slate** — click **Reset demo state**. For a full wipe including identity, stop the server and delete `backend/aegis.db*` and `backend/agent_tokens.json`; the fleet reseeds on the next start and issues fresh tokens.
+- **Scripts say "No agent tokens"** — start the gateway once so the fleet is seeded.
+- **A button is greyed out** — your persona does not have that permission. Check the tooltip and sign in as the right role.
+- **Port 8000 in use** — an earlier run is still bound; stop it or use `--port 8001`.

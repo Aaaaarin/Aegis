@@ -3,6 +3,7 @@ __pycache__/
 backend/aegis.db
 backend/aegis.db-shm
 backend/aegis.db-wal
+backend/agent_tokens.json
 .venv/
 venv/
 .pytest_cache/
