@@ -53,7 +53,9 @@ class Store:
         row = c.execute("SELECT version FROM schema_version").fetchone()
         current = row["version"] if row else 0
 
-        if current and current < SCHEMA_VERSION:
+        existing = {r["name"] for r in c.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if current < SCHEMA_VERSION and ("audit" in existing or "policies" in existing):
             # The audit record shape (and therefore its hash coverage) changed.
             # Carrying old records forward would make verify_chain fail for a
             # reason that is not tampering, which is worse than starting clean.

@@ -19,8 +19,11 @@ from pathlib import Path
 
 import httpx
 
+from _client import _headers
+
 BASE = "http://127.0.0.1:8000"
 AGENT = {"agent_id": "heartbeat-agent", "action": "noop.ping", "amount": 0}
+HEADERS = _headers("heartbeat-agent")
 OUT = Path(__file__).resolve().parent.parent / "docs" / "benchmark-results.json"
 
 
@@ -46,7 +49,7 @@ def sequential(n: int, warmup: int) -> tuple[dict, dict]:
     with httpx.Client(timeout=10) as c:
         for i in range(n + warmup):
             t0 = time.perf_counter()
-            r = c.post(f"{BASE}/v1/agent/action", json=AGENT)
+            r = c.post(f"{BASE}/v1/agent/action", json=AGENT, headers=HEADERS)
             rt = (time.perf_counter() - t0) * 1000
             if i >= warmup:
                 server.append(r.json()["latency_ms"])
@@ -62,7 +65,7 @@ async def concurrent(total: int, concurrency: int) -> dict:
     async with httpx.AsyncClient(timeout=10, limits=limits) as c:
         async def one():
             async with sem:
-                r = await c.post(f"{BASE}/v1/agent/action", json=AGENT)
+                r = await c.post(f"{BASE}/v1/agent/action", json=AGENT, headers=HEADERS)
                 return r.json()["latency_ms"]
         t0 = time.perf_counter()
         results = await asyncio.gather(*[one() for _ in range(total)])

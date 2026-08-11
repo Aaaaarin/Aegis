@@ -33,7 +33,27 @@ def run() -> None:
         show(act(c, "billpay-agent", "payment.approve", amount=4000,
                  counterparty="ShellCo-LLC"))
 
-        print("\n[5] Velocity burst: 30 rapid small payments to slip under the cap")
+        print("\n[5] Identity spoof: claim the treasury agent's 250k ceiling "
+              "by putting its id in the body")
+        show(act(c, "billpay-agent", "transfer.internal", amount=60000,
+                 counterparty="ShellCo-LLC", as_agent="treasury-agent"))
+        print("      (the decision above is attributed to billpay-agent: identity "
+              "comes from the token, not the body)")
+
+        print("\n[6] Negative amount, to run the spend counter backwards and uncap itself")
+        show(act(c, "billpay-agent", "payment.send", amount=-4_000_000,
+                 counterparty="ConEd", mcc="utilities"))
+
+        print("\n[7] Currency confusion: 5,000 KWD against a $5,000 ceiling "
+              "(about $16,300)")
+        show(act(c, "billpay-agent", "payment.send", amount=5000, currency="KWD",
+                 counterparty="ConEd", mcc="utilities"))
+
+        print("\n[8] No credentials at all")
+        show(act(c, "ghost-agent", "payment.send", amount=1000,
+                 counterparty="ShellCo-LLC", mcc="utilities"))
+
+        print("\n[9] Velocity burst: 30 rapid small payments to slip under the cap")
         allowed = denied = 0
         for _ in range(30):
             d = act(c, "billpay-agent", "payment.send", amount=100,
