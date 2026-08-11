@@ -51,6 +51,26 @@ function setError(message) {
 }
 function can(permission) { return session && session.permissions.includes(permission); }
 
+// ------------------------------------------------------------------ theme
+const THEME_KEY = "aegis-theme";
+function currentTheme() { return document.documentElement.getAttribute("data-theme") || "dark"; }
+function setTheme(theme, persist) {
+  document.documentElement.setAttribute("data-theme", theme);
+  if (persist) { try { localStorage.setItem(THEME_KEY, theme); } catch { /* private mode */ } }
+  $("themeIconMoon").classList.toggle("hidden", theme === "light");
+  $("themeIconSun").classList.toggle("hidden", theme !== "light");
+  // Chart.js colors are inline JS, not CSS, so they need an explicit refresh.
+  if (lastState) renderChart(lastState.agents);
+}
+$("themeToggle").onclick = () => setTheme(currentTheme() === "light" ? "dark" : "light", true);
+setTheme(currentTheme(), false);
+try {
+  // Follow the OS theme live, but only until the operator picks one explicitly.
+  matchMedia("(prefers-color-scheme: light)").addEventListener("change", (e) => {
+    if (!localStorage.getItem(THEME_KEY)) setTheme(e.matches ? "light" : "dark", false);
+  });
+} catch { /* older browsers: the toggle button still works */ }
+
 // ------------------------------------------------------------------ sign in
 async function initLogin() {
   const personas = await (await fetch("/auth/personas")).json();
@@ -296,7 +316,7 @@ function renderAgents(agents) {
     }
     head.appendChild(title);
     const button = el("button",
-      `btn text-xs font-semibold px-2.5 py-1 rounded-md ${a.revoked ? "bg-emerald-700 hover:bg-emerald-600" : "bg-red-800 hover:bg-red-700"}`,
+      `btn text-xs font-semibold px-2.5 py-1 rounded-md text-white ${a.revoked ? "bg-emerald-700 hover:bg-emerald-600" : "bg-red-800 hover:bg-red-700"}`,
       a.revoked ? "Restore" : "Revoke");
     button.disabled = !can("control.revoke");
     button.onclick = () => {
@@ -371,8 +391,8 @@ function renderPending(pending, serverTime) {
     card.appendChild(left);
 
     const buttons = el("div", "flex gap-2");
-    const approve = el("button", "btn text-xs font-semibold px-2.5 py-1.5 rounded-md bg-emerald-700 hover:bg-emerald-600", "Approve");
-    const reject = el("button", "btn text-xs font-semibold px-2.5 py-1.5 rounded-md bg-red-800 hover:bg-red-700", "Reject");
+    const approve = el("button", "btn text-xs font-semibold px-2.5 py-1.5 rounded-md text-white bg-emerald-700 hover:bg-emerald-600", "Approve");
+    const reject = el("button", "btn text-xs font-semibold px-2.5 py-1.5 rounded-md text-white bg-red-800 hover:bg-red-700", "Reject");
     approve.disabled = reject.disabled = !can("approval.decide");
     if (approve.disabled) approve.title = reject.title = `Your role (${session.role}) cannot release payments`;
     approve.onclick = () => act(`/admin/pending/${p.seq}/approve`);
@@ -429,26 +449,40 @@ function renderAccounts(accounts) {
   }
 }
 
+function chartTheme() {
+  // Chart.js colors are plain JS strings, not CSS, so the current theme's
+  // custom properties are read fresh on every render rather than baked in once.
+  const css = getComputedStyle(document.documentElement);
+  const v = (name) => css.getPropertyValue(name).trim();
+  return { track: v("--track"), grid: v("--chart-grid"), tick: v("--chart-tick"),
+           tickX: v("--chart-tick-x"), legend: v("--chart-legend") };
+}
 function renderChart(agents) {
   const spend = agents.filter((a) => a.caps.daily);
   const labels = spend.map((a) => a.agent_id.replace("-agent", ""));
   const used = spend.map((a) => a.daily_spent);
   const caps = spend.map((a) => a.caps.daily);
+  const t = chartTheme();
   if (!spendChart) {
     spendChart = new Chart($("spendChart"), {
       type: "bar",
       data: { labels, datasets: [
         { label: "spent", data: used, backgroundColor: "#E8590C" },
-        { label: "daily cap", data: caps, backgroundColor: "#262c37" }] },
+        { label: "daily cap", data: caps, backgroundColor: t.track }] },
       options: { responsive: true, animation: false,
-        scales: { y: { ticks: { color: "#6b7280", font: { family: "IBM Plex Mono" } }, grid: { color: "#1d222b" } },
-                  x: { ticks: { color: "#9aa1ad", font: { family: "IBM Plex Mono" } }, grid: { display: false } } },
-        plugins: { legend: { labels: { color: "#9aa1ad", font: { family: "Instrument Sans" } } } } },
+        scales: { y: { ticks: { color: t.tick, font: { family: "IBM Plex Mono" } }, grid: { color: t.grid } },
+                  x: { ticks: { color: t.tickX, font: { family: "IBM Plex Mono" } }, grid: { display: false } } },
+        plugins: { legend: { labels: { color: t.legend, font: { family: "Instrument Sans" } } } } },
     });
   } else {
     spendChart.data.labels = labels;
     spendChart.data.datasets[0].data = used;
     spendChart.data.datasets[1].data = caps;
+    spendChart.data.datasets[1].backgroundColor = t.track;
+    spendChart.options.scales.y.ticks.color = t.tick;
+    spendChart.options.scales.y.grid.color = t.grid;
+    spendChart.options.scales.x.ticks.color = t.tickX;
+    spendChart.options.plugins.legend.labels.color = t.legend;
     spendChart.update("none");
   }
 }

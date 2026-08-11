@@ -1014,14 +1014,25 @@ async def websocket_endpoint(ws: WebSocket, token: str = ""):
         ws_manager.disconnect(ws)
 
 
+# FastAPI's FileResponse sets Last-Modified/ETag but no Cache-Control, so
+# browsers fall back to heuristic caching and can silently keep serving a
+# pre-edit copy of the console across reloads within the same session — which
+# is exactly the wrong failure mode for a file that changes between rehearsals.
+# The console shell is small; no-cache costs nothing and buys "reload always
+# shows what's on disk." Vendored libraries (Tailwind, Chart.js, fonts) are
+# static and cacheable, so they keep normal caching.
+_NO_CACHE = {"Cache-Control": "no-cache, must-revalidate"}
+
+
 @app.get("/")
 def index():
-    return FileResponse(FRONTEND / "index.html")
+    return FileResponse(FRONTEND / "index.html", headers=_NO_CACHE)
 
 
 @app.get("/app.js")
 def app_js():
-    return FileResponse(FRONTEND / "app.js", media_type="application/javascript")
+    return FileResponse(FRONTEND / "app.js", media_type="application/javascript",
+                        headers=_NO_CACHE)
 
 
 @app.get("/vendor/{name:path}")

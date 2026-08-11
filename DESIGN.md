@@ -19,10 +19,12 @@
 
 ## Color
 - **Approach:** Restrained. Monochrome neutrals plus one brand accent. Semantic colors are reserved for decisions only.
-- **Accent:** `#E8590C` orange (Aarin's standing accent). Used for: brand shield, fleet spend bar, "spent" chart bars, primary buttons (Verify integrity, Apply live), checkbox accent. Nowhere else.
-- **Neutrals (CSS vars in index.html):** bg `#0b0d12`, card `#12151b`, elevated `#171c25`, line `#232935`, ink `#e8eaef`, ink-2 `#9aa1ad`, ink-3 `#6b7280`. Zinc Tailwind classes in JS-generated markup, never slate (slate is blue-tinted and fights the monochrome base).
-- **Semantic (decisions only):** ALLOW `#22c55e`, DENY `#ef4444`, HOLD `#f59e0b`. Emergency stop stays red radial; red is the universal e-stop and must not be reused for anything decorative.
+- **Accent:** `#E8590C` orange (Aarin's standing accent), unchanged across themes. Used for: brand shield, fleet spend bar, "spent" chart bars, primary buttons (Verify integrity, Apply live), checkbox accent. Nowhere else.
+- **Neutrals (CSS vars in index.html), dark (default):** bg `#0b0d12`, card `#12151b`, elevated `#171c25`, line `#232935`, ink `#e8eaef`, ink-2 `#9aa1ad`, ink-3 `#6b7280`. Zinc Tailwind classes in JS-generated markup, never slate (slate is blue-tinted and fights the monochrome base).
+- **Neutrals, light:** bg `#f5f6f8`, card `#ffffff`, elevated `#eef0f3`, line `#e1e4ea`, ink `#14171d`, ink-2 `#4b5563`, ink-3 `#6b7280`. Every color is a CSS custom property on `:root`, overridden under `:root[data-theme="light"]`, so components never branch on theme — they read the variable.
+- **Semantic (decisions only):** ALLOW/DENY/HOLD get a dark and a light value each (`--ok`/`--deny`/`--hold`), tuned so both meet contrast on their own background. Emergency stop stays red radial in both themes; red is the universal e-stop and must not be reused for anything decorative.
 - **Spend bars:** neutral `#8b93a1` when healthy, amber above 70%, red above 90%. A bar with color is a bar that needs attention.
+- **Theme toggle:** icon-only, monochrome (`currentColor`), lives in the header next to the operator identity. Defaults to the OS `prefers-color-scheme`; an explicit click persists to `localStorage` and stops following the OS. No flash on load — the theme attribute is set by an inline script before the stylesheet paints.
 
 ## Spacing
 - **Base unit:** 4px, comfortable density.
@@ -45,3 +47,4 @@
 | Date | Decision | Rationale |
 |------|----------|-----------|
 | 2026-08-11 | Initial system created by /design-consultation | Fixed "zoomed out" console: 17px root scale, Instrument Sans + IBM Plex Mono, monochrome + #E8590C accent, p-6/gap-6 spacing, 1520px max width |
+| 2026-08-12 | Added a light theme + toggle, on explicit request | Every color moved to a CSS custom property with a light override; static Tailwind utility colors used in JS-rendered markup (zinc/emerald/red/amber scales, arbitrary-hex classes) get scoped `!important` overrides under `[data-theme="light"]` since they can't be re-authored as vars. Chart.js colors are re-read from the vars on every render since Chart.js state is JS, not CSS. |
