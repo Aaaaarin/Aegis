@@ -17,21 +17,9 @@ from spend import SpendTracker
 from store import Store
 
 
-# --------------------------------------------------------------------------
-def build_gateway(fleet_cap=3_000_000, threshold=75, hitl=True):
-    store = Store(":memory:")
-    policies = {p.agent_id: p for p in seed_policies()}
-    config = GovernanceConfig(fleet_daily_cap=fleet_cap, risk_threshold=threshold,
-                              hitl_enabled=hitl)
-    spend = SpendTracker(config.fleet_daily_cap)
-    control = ControlPlane()
-    audit = AuditLog(store)
-    return Gateway(policies=policies, spend=spend, control=control,
-                   audit=audit, config=config)
-
-
-def req(agent_id, action, **kw):
-    return ActionRequest(agent_id=agent_id, action=action, **kw)
+# The fully wired gateway (store, ledger, FX, incidents) lives in conftest, so
+# these tests exercise the same object graph the server runs.
+from conftest import build_gateway, req  # noqa: E402
 
 
 # ---- policy engine (granular permissions) --------------------------------
@@ -104,15 +92,30 @@ def test_fleet_cap():
 
 
 def test_velocity_limit():
+    """Velocity is measured on ATTEMPTS, so a denied probe costs budget too."""
     from models import Caps, Velocity
     st = SpendTracker(10_000_000)
     now = time.time()
     v = Velocity(max_count=3, per_seconds=60)
     for _ in range(3):
         ok, _, _ = st.check("a", 1, None, Caps(), v, now); assert ok
+        st.record_attempt("a", now)
         st.reserve("a", 1, None, now)
     ok, _, _ = st.check("a", 1, None, Caps(), v, now)
     assert not ok  # 4th within window
+
+
+def test_per_mcc_cap():
+    from models import Caps
+    st = SpendTracker(10_000_000)
+    now = time.time()
+    caps = Caps(per_txn=5_000, daily=50_000, per_mcc={"telecom": 6_000})
+    ok, _, _ = st.check("a", 5_000, "telecom", caps, None, now); assert ok
+    st.reserve("a", 5_000, "telecom", now)
+    ok, reason, _ = st.check("a", 5_000, "telecom", caps, None, now)
+    assert not ok and "Per-MCC" in reason
+    # A different category is unaffected by the telecom ceiling.
+    ok, _, _ = st.check("a", 5_000, "saas", caps, None, now); assert ok
 
 
 # ---- gateway pipeline ----------------------------------------------------
