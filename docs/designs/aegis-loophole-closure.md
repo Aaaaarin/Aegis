@@ -1,5 +1,5 @@
 ---
-status: ACTIVE
+status: DELIVERED
 ---
 # CEO Plan: Aegis loophole closure and finals hardening
 
@@ -115,6 +115,56 @@ by the code. Each must be implemented or retracted:
 1. per-MCC spend caps: counted and displayed, never enforced
 2. "policy + cap editor": no per-agent policy editor exists in the UI
 3. separation of duties as a structural control: never fires in the real path
+
+## Delivery record (2026-08-11)
+
+All of the accepted scope shipped on the `finals-hardening` branch. Each finding
+maps to the test that now blocks its regression.
+
+| # | Finding | Closed by | Test |
+|---|---------|-----------|------|
+| A1 | Negative amount uncaps an agent | `models.ActionRequest` non-negative, finite, bounded | `test_A1_negative_amount_cannot_uncap_an_agent`, API 422 |
+| A2 | `agent_id` self-asserted | `auth.current_agent`; the body value is discarded | `test_A2_agent_id_cannot_be_spoofed_from_the_body` |
+| A3 | Emergency stop did not stop approvals | `_run_gates()` shared by both paths | `test_A3_emergency_stop_also_stops_approvals` |
+| A4 | Revoked agent paid through a stale hold | same | `test_A4_revoked_agent_cannot_move_money_through_a_stale_hold` |
+| A5 | Hold approval skipped every cap | same | `test_A5_hold_approval_recheck_every_cap` |
+| A6 | Risk laundering via a $1 warm-up | novelty needs count, value and age, from durable history | `test_A6_risk_laundering_no_longer_defeats_human_in_the_loop` |
+| A7 | Unauthenticated admin API | operator sessions and the role matrix | `test_A7_admin_api_requires_a_session` (11 routes) |
+| A8 | Denied attempts cost no velocity | attempt-velocity separated from allow-velocity | `test_A8_denied_attempts_consume_velocity_budget` |
+| A9 | Caps were currency-blind | `fx.py` normalization before every comparison | `test_A9_caps_are_currency_normalized`, `test_A9b_unknown_currency_fails_closed` |
+| A10 | Time window failed open | `parse_window()` plus write-time rejection | `test_A10_malformed_time_window_fails_closed` |
+| B1 | No operator actions in the chain | `actor_type` / `actor_id` / `event_type` | `test_B1_control_plane_actions_are_recorded_with_a_reason` |
+| B2 | Chain unanchored | checkpoints landed; signing deferred and named | `test_B_chain_checkpoint_records_a_root_hash` |
+| B3 | Tamper endpoint shipped unauthenticated | demo-mode flag plus `demo.run` permission | covered by the admin-surface probe |
+| B4 | Tamper invisible in the table | memory updated alongside SQLite | `test_B4_tamper_is_visible_in_the_rendered_table` |
+| B5 | No export | `/audit/export` JSON and CSV with verification and chain head | `test_B5_audit_export_is_a_verifiable_artifact` |
+| C1-C4 | State evaporated on restart | everything volatile moved behind `store.py` | `test_C1`, `test_C2`, `test_C2b`, `test_C3`, `test_C4` |
+| C5 | No demo reset | `POST /admin/demo/reset` and a console button | `test_demo_reset_clears_runtime_state_but_keeps_identity` |
+| D1 | `decide()` blocked the event loop | `run_in_threadpool` on the decision path | verified under the benchmark scenario |
+| D2 | No answer for a PEP outage | fail-closed plus signed offline grants | `test_offline_grant_is_signed_bounded_and_reconciled` |
+| D3 | No rate or body limit | per-principal token bucket, 64KB body cap | `test_oversized_body_is_refused` |
+| D4 | `counts()` KeyError killed the dashboard | aggregated in SQL with defaults | `test_D4_counts_never_raises_on_an_unexpected_outcome` |
+| E1 | Stored XSS into the operator console | every interpolated field written as text | verified live in the browser: payload rendered, not executed |
+| E2/E3 | Open CORS, unauthenticated WebSocket | same-origin CORS, session-gated socket | `test_websocket_requires_a_session` |
+| E4 | CDN-dependent console | Tailwind, Chart.js and fonts vendored | served from `/vendor`, verified offline-capable |
+| E5 | `checks[]` rendered nowhere | decision drawer on every feed and audit row | `test_E5_decision_detail_exposes_the_per_control_trace` |
+| F1 | Per-MCC caps counted, never enforced | `caps.per_mcc` enforced in `spend.check` | `test_F1_per_mcc_caps_are_enforced_not_just_counted` |
+| F2 | No per-agent policy editor | editor with versions, propose, activate, rollback | `test_policy_versions_and_rollback` |
+| F3 | SoD never fired in the real path | write-time validation plus human dual control | `test_F3*`, `test_proposal_cannot_be_activated_by_its_author` |
+| Pack 5 | Policy simulation | `simulate.py` and the console button | `test_policy_simulation_reports_the_delta_before_activation` |
+
+Also delivered and not on the original list: idempotency keys, a double-entry
+ledger so an ALLOW moves a balance, an incident engine with auto-quarantine, and
+`/admin/metrics`.
+
+Three stale diagrams were updated in the same change: the pipeline block in
+`docs/ARCHITECTURE.md`, the one-line pipeline in `README.md`, and the six-check
+table in `user_guide.md` §3.
+
+Deferred exactly as decided: a live LLM agent, signed and externally anchored
+checkpoints, and implemented Postgres/Redis/rail adapters. Each is written up in
+`TODOS.md`, and each is described as roadmap rather than built in the README swap
+table.
 
 ## Reviewer Concerns
 

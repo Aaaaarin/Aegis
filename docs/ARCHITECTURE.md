@@ -3,45 +3,70 @@
 ## Control plane + data plane
 
 ```
-        SCRIPTED AGENT FLEET                         OPERATOR CONSOLE (browser)
-  billpay · treasury · payroll · FX · proc       policies · caps · live feed · 🔴 STOP · audit
-        │  every action = 1 governed request                │  WebSocket (live) + REST (admin)
-        ▼                                                    ▼
+     AGENT FLEET (bearer token each)              OPERATOR CONSOLE (session + role)
+  billpay · treasury · payroll · FX · proc     policy · caps · feed · STOP · audit · export
+        │  every action = 1 governed request              │  WebSocket (live) + REST (admin)
+        ▼                                                  ▼
  ┌──────────────────────  AEGIS GATEWAY  (FastAPI, one process)  ──────────────────────────────┐
- │  POST /v1/agent/action  →  ENFORCEMENT PIPELINE (the PEP), fail-closed, one lock:            │
+ │                       auth.py — identity in, before anything else                            │
+ │   agent token -> agent_id (the body is never trusted)   |   operator session -> role -> RBAC │
+ │                                                                                              │
+ │  POST /v1/agent/action  →  _run_gates(), fail-closed, one lock:                               │
  │    1. kill-switch on?     → DENY(halted)                                                     │
  │    2. agent revoked?      → DENY(revoked)                                                    │
- │    3. policy allows?      → DENY(policy)      ← granular per-agent permissions               │
- │    4. spend caps ok?      → DENY(cap/velocity)← real-time atomic counters                    │
- │    5. risk >= threshold?  → HOLD(pending approval)  ← human-in-the-loop                      │
- │    6. else                → ALLOW + reserve budget                                           │
- │  EVERY outcome → append to hash-chained audit log → broadcast over WebSocket                 │
- └──────────┬──────────────┬───────────────┬──────────────┬───────────────┬────────────────────┘
-    policy_engine.py    spend.py        control.py       audit.py        risk.py
-       (PDP)        (caps/velocity)  (kill/revoke)  (tamper-evident)   (scoring)
+ │    3. known agent?        → DENY(default-deny)                                               │
+ │    4. FX normalize        → DENY(no rate)     ← every cap is compared in USD                 │
+ │    5. policy allows?      → DENY(policy)      ← granular per-agent permissions               │
+ │    6. caps + velocity ok? → DENY(cap/velocity)← per-txn, daily, per-MCC, fleet, attempts      │
+ │    7. risk >= threshold?  → HOLD(pending approval)  ← human-in-the-loop, with a TTL          │
+ │    8. else                → ALLOW + reserve + double-entry ledger posting                    │
+ │                                                                                              │
+ │  POST /admin/pending/{seq}/approve → THE SAME _run_gates(), steps 1-6, at release time       │
+ │  EVERY outcome → hash-chained audit log (agent AND operator events) → WebSocket broadcast    │
+ └───┬───────────┬────────────┬───────────┬──────────┬──────────┬──────────┬──────────┬────────┘
+  auth.py  policy_engine  spend.py   control.py   risk.py    fx.py    audit.py   ledger.py
+ (identity)    (PDP)   (caps/veloc) (kill/revoke) (scoring)  (USD)  (chain)   (balances)
+                                     incidents.py (auto-quarantine)  simulate.py (what-if)
                               │  durable ▼
-                          store.py — SQLite (WAL): policies, config, audit chain
+      store.py — SQLite (WAL): identity, sessions, policy versions, control state, spend,
+      holds, counterparties, incidents, accounts, ledger, FX rates, checkpoints, audit chain
 ```
 
-- **Data plane (PEP):** `gateway.py`. The pipeline every action flows through.
-  A single lock serializes each decision, so spend *check → reserve* is atomic.
-  Fail-closed: control-plane checks (halt, revoke) run first, and an unknown
-  agent is denied by default.
-- **Control plane:** the policy engine (PDP), spend accounting, kill switch /
-  revocation, audit log, and the operator API/dashboard.
+- **Data plane (PEP):** `gateway.py`. A single lock serializes each decision, so
+  spend *check → reserve* is atomic. Fail-closed throughout: control-plane checks
+  run first, an unknown agent is denied by default, an unknown currency is denied
+  rather than guessed, and an action the audit log cannot record is not permitted.
+- **Control plane:** identity and RBAC, the policy engine (PDP), spend accounting,
+  kill switch / revocation, the incident engine, the audit log, and the operator
+  API/dashboard.
+- **One gate sequence, two entry points.** `_run_gates()` is called by the action
+  path *and* the approval path. That is deliberate: when the approval path had
+  its own shortcut into `spend.reserve`, a held payment could be released while
+  the fleet was emergency-stopped, after the agent had been revoked, and past a
+  fully consumed cap. Operator approval is a vote on risk, not an override of
+  enforcement.
+- **Nothing volatile.** Spend counters, the hold queue, counterparty history, the
+  halt flag and the revocation set all live behind `store.py`. A crash loop used
+  to be a way around the kill switch.
 
 ## Modules
 
 | File | Responsibility |
 |---|---|
-| `gateway.py` | Orchestrates the ordered pipeline; HOLD queue + approve/reject. |
-| `policy_engine.py` | Default-deny declarative evaluation; conditions; separation-of-duties. Engine-agnostic `evaluate()` — the OPA/Cedar swap point. |
-| `spend.py` | Per-txn / per-agent-daily / per-fleet / per-MCC caps + rolling velocity; atomic check + reserve. |
-| `control.py` | Global emergency stop and per-agent revocation, read on every request. |
-| `audit.py` | Append-only hash-chained log; `verify_chain()` pinpoints tampering. |
-| `risk.py` | Transparent weighted risk score → HOLD above threshold. |
-| `store.py` | SQLite (WAL) persistence — the Postgres swap point. |
-| `main.py` | FastAPI: gateway endpoint, admin/control API, audit API, WebSocket, serves dashboard. |
+| `gateway.py` | `_run_gates()`, the one ordered gate sequence, used by the action path and the approval path; HOLD lifecycle with TTL, escalation and auto-deny; idempotency. |
+| `auth.py` | Agent tokens, operator sessions, the six-persona RBAC matrix, signed offline grants. Nothing else turns a credential into a principal. |
+| `policy_engine.py` | Default-deny declarative evaluation; conditions; separation-of-duties; `validate_policy()` for write-time rejection. Engine-agnostic `evaluate()` — the OPA/Cedar swap point. |
+| `spend.py` | Per-txn / per-agent-daily / per-MCC-daily / per-fleet caps + a rolling velocity window over attempts; atomic check + reserve; written through to the store. |
+| `control.py` | Global emergency stop and per-agent revocation, read on every request, written through so both survive a restart. |
+| `risk.py` | Transparent weighted risk score → HOLD above threshold; counterparty novelty from durable history. |
+| `fx.py` | Currency normalization to USD. A missing rate denies; it never defaults. |
+| `audit.py` | Append-only hash-chained log over agent and operator events; `verify_chain()` pinpoints tampering; checkpoints; export feeds. |
+| `ledger.py` | Accounts and double-entry postings, plus the `RailAdapter` seam where a real payment rail attaches. |
+| `incidents.py` | Deny-burst detection, incident lifecycle, auto-quarantine. |
+| `simulate.py` | Replays recorded traffic against a candidate policy and reports the decision delta before activation. |
+| `demo.py` | In-console scenario runners, so the stage needs no terminal. |
+| `store.py` | SQLite (WAL) persistence, 20 tables with a schema version — the Postgres swap point. |
+| `main.py` | FastAPI: gateway endpoint, auth, admin/control API, audit API, WebSocket, serves the dashboard and its vendored assets. |
 
 ## Policy model (per agent, declarative)
 
@@ -59,15 +84,33 @@
     }
   }],
   "deny_actions": [],
-  "caps": { "per_txn": 5000, "daily": 50000 },
-  "sod_conflicts": ["payment.approve"]
+  "caps": {
+    "per_txn": 5000,
+    "daily": 50000,
+    "per_mcc": { "utilities": 20000, "telecom": 15000, "saas": 25000 }
+  },
+  "sod_conflicts": ["payment.approve"],
+  "version": 1,
+  "updated_by": "seed"
 }
 ```
 
-**Separation of duties:** a global conflict matrix (`payee.create` ⊥
-`payment.approve`, `payment.initiate` ⊥ `payment.approve`). If an agent holds one
-side of a pair and attempts the other, it is denied — no single agent both
-onboards a payee and approves paying it.
+Policies are versioned. A write stores a new version and activates it; a
+*proposal* stores a version without activating it. `validate_policy()` rejects a
+structurally broken policy on write rather than at request time: duplicate rules,
+a malformed time window, a rule ceiling above the agent cap, a counterparty on
+both lists, or a policy holding both sides of a separation-of-duties pair.
+
+**Separation of duties, at two levels.**
+
+*Between agents:* a global conflict matrix (`payee.create` ⊥ `payment.approve`,
+`payment.initiate` ⊥ `payment.approve`). An agent holding one side and attempting
+the other is denied, and a policy granting both is rejected when it is saved.
+
+*Between humans:* the level that actually fires in production. The operator who
+authors a policy cannot activate it, and the operator who authors the policy
+governing an agent cannot release that agent's held payments. A risk officer
+writes controls; an approver releases money; neither can do the other's job.
 
 ## Threat model (what each control stops)
 
@@ -82,6 +125,17 @@ onboards a payee and approves paying it.
 | A model update turns the whole fleet unsafe | Global emergency stop (one button) |
 | Insider edits the audit trail to hide activity | Hash-chained log; verification detects + localizes tampering |
 | A large but legitimate-looking transfer | Risk score → human-in-the-loop HOLD |
+| One agent claiming another agent's authority | Identity derived from a bearer token; the body's `agent_id` is discarded |
+| A compromised agent calling the control plane to widen its own policy | Operator sessions and the role matrix on every admin route |
+| A negative amount run backwards through a spend counter | Non-negative, finite, bounded amounts at the model boundary |
+| Foreign currency used to walk past a USD ceiling | FX normalization before every cap comparison; a missing rate denies |
+| A token warm-up payment to shed the novelty penalty | Counterparty established only on count, value and age together |
+| Free reconnaissance with denied probes | Velocity counts attempts, and a denial burst opens an incident and quarantines the agent |
+| Releasing a held payment past a stop, revocation or cap | The approval path re-runs every gate at release time |
+| Restarting the process to clear a halt or a revocation | Control state and revocations are durable |
+| A payment executed twice by a retry | Idempotency keys on the action |
+| A stored payload in an agent field executing in the operator console | Every interpolated field is written as text, never markup |
+| The PEP itself being unavailable | Agents fail closed; a bounded, signed offline grant is the only alternative authority, and it is reconciled into the chain |
 
 ## Latency note
 

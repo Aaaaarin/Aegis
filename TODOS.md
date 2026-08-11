@@ -78,16 +78,43 @@ Neither interface needs to change.
 
 ---
 
-## P1 — process, do this now
+## Done
 
-### Put the project under git
+### Put the project under git — DONE 2026-08-11
 
-**What:** `git init`, commit the current state, and branch before further work.
+`git init`, baseline commit, then the hardening work on a `finals-hardening`
+branch. There is now history, diff and revert.
 
-**Why:** There is no version control at all. No revert, no history, no diff. Two
-Claude sessions are editing this project concurrently right now (this one on
-`backend/`, another on `frontend/`), and nothing prevents one from silently
-overwriting the other. This is the largest process risk to the finals build and
-the cheapest thing on the list to fix.
+### Approach C plus policy simulation — DONE 2026-08-11
 
-**Effort:** S (~30 seconds). **Priority:** P1, blocking.
+The full accepted scope of `docs/designs/aegis-loophole-closure.md` shipped:
+twelve enforcement bypasses closed, identity and RBAC, durable state, the audit
+and money surfaces, and what-if policy simulation. See that document's delivery
+record for the item-by-item mapping.
+
+---
+
+## New, found during the build
+
+### Rotate an agent token without a restart
+
+**What:** `POST /admin/agent/{id}/rotate-token` returning a new token and
+invalidating the old one, with the rotation recorded in the chain.
+
+**Why:** The runbook's compromise path currently says "delete
+`backend/agent_tokens.json` and restart", which rotates every agent at once and
+takes the fleet down to contain one agent. The `agents` table already carries
+`token_version`, so the seam exists.
+
+**Effort:** S (~20 min with CC). **Priority:** P2.
+
+### Operator identity from the bank's IdP
+
+**What:** Replace the seeded demo operators with SSO/OIDC behind the same role
+matrix.
+
+**Why:** The six personas and the permission matrix are real; the credentials
+behind them are seeded demo passwords, which is fine for a hackathon and not for
+anything else. The swap point is `auth.Authenticator.login`.
+
+**Effort:** M. **Priority:** P2, before any pilot.
