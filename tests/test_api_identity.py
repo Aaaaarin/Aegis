@@ -191,6 +191,18 @@ def test_E5_decision_detail_exposes_the_per_control_trace(client, agent_tokens):
     assert detail.status_code == 200 and detail.json()["seq"] == seq
 
 
+def test_E5b_an_agent_sees_its_own_trace_and_no_one_elses(client, agent_tokens):
+    client.cookies.clear()
+    mine = client.post("/v1/agent/action", json=BILLPAY_BODY,
+                       headers=agent_headers(agent_tokens, "billpay-agent")).json()
+    ok = client.get(f"/v1/decision/{mine['seq']}",
+                    headers=agent_headers(agent_tokens, "billpay-agent"))
+    assert ok.status_code == 200 and ok.json()["agent_id"] == "billpay-agent"
+    other = client.get(f"/v1/decision/{mine['seq']}",
+                       headers=agent_headers(agent_tokens, "fx-agent"))
+    assert other.status_code == 404, "an agent must not read another agent's decisions"
+
+
 def test_B5_audit_export_is_a_verifiable_artifact(client):
     auditor = login(client, "auditor", "audit123")
     j = client.get("/audit/export?format=json", headers=auditor)

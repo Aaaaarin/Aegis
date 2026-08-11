@@ -153,13 +153,28 @@ SYSTEM = Principal(kind=ActorType.SYSTEM, id="system", display_name="Aegis")
 class Authenticator:
     def __init__(self, store):
         self.store = store
+        # Agent identity is resolved on every single action, so the digest is
+        # cached in memory. Only successful lookups are cached, so an invalid
+        # token still costs a database read and cannot be used to probe cheaply.
+        # Issuing or revoking a token clears the entry.
+        self._agent_cache: dict[str, str] = {}
 
     # -- agents ------------------------------------------------------------
     def agent_from_token(self, token: str) -> Optional[str]:
         if not token:
             return None
-        agent = self.store.agent_by_token_hash(token_hash(token))
-        return agent.agent_id if agent else None
+        digest = token_hash(token)
+        cached = self._agent_cache.get(digest)
+        if cached is not None:
+            return cached
+        agent = self.store.agent_by_token_hash(digest)
+        if agent is None:
+            return None
+        self._agent_cache[digest] = agent.agent_id
+        return agent.agent_id
+
+    def forget_agent_tokens(self) -> None:
+        self._agent_cache.clear()
 
     def issue_agent_token(self, agent_id: str, name: str = "", owner: str = "") -> str:
         from models import AgentIdentity
@@ -167,6 +182,7 @@ class Authenticator:
         self.store.save_agent(AgentIdentity(
             agent_id=agent_id, name=name, owner=owner, token_hash=token_hash(token),
             created_at=time.time(), active=True))
+        self.forget_agent_tokens()
         return token
 
     # -- operators ---------------------------------------------------------

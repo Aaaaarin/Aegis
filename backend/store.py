@@ -35,16 +35,41 @@ SCHEMA_VERSION = 2
 class Store:
     def __init__(self, path: str | Path = DEFAULT_DB):
         self.path = str(path)
-        self._conn = sqlite3.connect(self.path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._write_lock = threading.Lock()
+        self._write_lock = threading.RLock()
+        self._local = threading.local()
+        # A single sqlite3.Connection is NOT safe to share across threads, and the
+        # decision path now runs on a threadpool. Sharing one connection returned
+        # partially-populated rows under concurrent load. Each thread gets its own
+        # connection to the file; an in-memory database cannot be shared that way,
+        # so it keeps one connection and serializes all access behind the lock.
+        self._memory = self.path == ":memory:"
+        # An in-memory database is private to its connection unless it is opened
+        # in shared-cache mode, so name it and keep one connection alive to own it.
+        self._dsn = (f"file:aegis-mem-{id(self)}?mode=memory&cache=shared"
+                     if self._memory else self.path)
+        self._keeper = self._connect() if self._memory else None
+        self._migrate()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self._dsn, check_same_thread=False, timeout=10.0,
+                               uri=self._memory)
+        conn.row_factory = sqlite3.Row
         # WAL + NORMAL sync: durable audit writes without a full fsync per commit,
         # which keeps per-action enforcement overhead low (sub-ms decision path).
         if self.path != ":memory:":
-            self._conn.execute("PRAGMA journal_mode=WAL")
-            self._conn.execute("PRAGMA synchronous=NORMAL")
-        self._conn.execute("PRAGMA foreign_keys=ON")
-        self._migrate()
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=10000")
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+
+    @property
+    def _conn(self) -> sqlite3.Connection:
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = self._connect()
+            self._local.conn = conn
+        return conn
 
     # -- schema ------------------------------------------------------------
     def _migrate(self) -> None:
@@ -501,6 +526,14 @@ class Store:
                 "payment_count": r["payment_count"], "total_usd": r["total_usd"]}
         return out
 
+    def counterparty(self, agent_id: str, counterparty: str) -> Optional[dict]:
+        """One row, on the hot path. Loading the whole table per decision was the
+        kind of thing that only shows up under a benchmark."""
+        row = self._conn.execute(
+            "SELECT first_seen, last_seen, payment_count, total_usd FROM counterparties "
+            "WHERE agent_id = ? AND counterparty = ?", (agent_id, counterparty)).fetchone()
+        return dict(row) if row else None
+
     def record_counterparty(self, agent_id: str, counterparty: str,
                             amount_usd: float, now: float) -> None:
         with self._write_lock:
@@ -681,4 +714,10 @@ class Store:
             self._commit()
 
     def close(self) -> None:
-        self._conn.close()
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            conn.close()
+            self._local.conn = None
+        if self._keeper is not None:
+            self._keeper.close()
+            self._keeper = None

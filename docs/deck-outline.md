@@ -58,7 +58,7 @@ by the server, not by convention.
 
 **9 · It's measured, not hand-waved**
 Enforcement overhead **p50 ~0.6 ms** per action, reproducible from the console.
-Kill-switch flip ~0.01 ms. **87 automated tests**, and the number that matters:
+Kill-switch flip ~0.01 ms. **89 automated tests**, and the number that matters:
 an adversarial suite that replays **twelve enforcement bypasses we found in our
 own build** and asserts every one is closed. Say it plainly: we attacked this
 ourselves and wrote the attacks down. Visual: the benchmark bar + the adversarial

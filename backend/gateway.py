@@ -82,7 +82,7 @@ class Gateway:
                             ) -> Optional[CounterpartyStats]:
         if not counterparty or self.store is None:
             return None
-        row = self.store.load_counterparties().get((agent_id, counterparty))
+        row = self.store.counterparty(agent_id, counterparty)
         if row is None:
             return None
         return CounterpartyStats(payment_count=row["payment_count"],

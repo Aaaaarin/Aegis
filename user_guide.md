@@ -223,9 +223,9 @@ The scripts read their bearer tokens from `backend/agent_tokens.json`. They stil
 
 ## 10. Numbers to have ready
 
-- **p50 about 0.6 ms** full-pipeline enforcement overhead per action, including the durable audit write. Run the Benchmark button for live p50/p95/p99.
+- **p50 about 0.7 ms** full-pipeline enforcement overhead per action, including FX normalization, the durable audit write and the ledger posting. Run the Benchmark button for live p50/p95/p99.
 - **About 0.01 ms** server-side emergency-stop flip.
-- **87 automated tests**, including an adversarial suite that replays twelve demonstrated enforcement bypasses, two audit defects and four state-durability defects and asserts each one is closed.
+- **89 automated tests**, including an adversarial suite that replays twelve demonstrated enforcement bypasses, two audit defects and four state-durability defects and asserts each one is closed.
 - **8 attack classes** in the rogue scenario, each stopped by a different control.
 
 Everything is reproducible live from the console.

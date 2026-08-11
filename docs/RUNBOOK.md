@@ -116,7 +116,7 @@ is the signature of a compromised or misconfigured one.
    balances. Agents, tokens and policies survive.
 2. Confirm you are signed in as the persona whose story you are telling.
 3. If the previous session ended with a tamper demo, the reset clears it.
-4. `python -m pytest tests/ -q` should report 87 passed. **If any adversarial
+4. `python -m pytest tests/ -q` should report 89 passed. **If any adversarial
    probe fails, the build is not shippable.**
 
 ---

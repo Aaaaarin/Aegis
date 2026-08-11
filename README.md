@@ -55,13 +55,16 @@ the kill switch, a revocation or a consumed cap.
 
 ## Measured results (laptop, single process)
 
-- **Enforcement overhead per action: p50 ~0.6 ms** (full allow path incl.
-  durable audit write and the ledger entry). Reproduce it from the console.
+- **Enforcement overhead per action: p50 ~0.7 ms** (full allow path incl. FX
+  normalization, the durable audit write and the ledger entry). Reproduce it
+  from the console. The engine is deliberately single-threaded so
+  check-and-reserve is atomic; scaling is horizontal, and
+  [ARCHITECTURE.md](docs/ARCHITECTURE.md) says what that costs under a burst.
 - **Emergency stop:** kill-switch flip ~0.01 ms; the next action returns `DENY`,
   including a payment already held for approval.
 - **Auditability:** whole-log hash verification; a simulated tamper is detected
   and localized to the exact sequence number.
-- **Enforcement accuracy:** 87 automated tests, including an adversarial suite
+- **Enforcement accuracy:** 89 automated tests, including an adversarial suite
   that replays twelve demonstrated enforcement bypasses, two audit defects and
   four state-durability defects and asserts each one is closed.
 
@@ -93,7 +96,7 @@ network boundary:
 python agents/fleet.py        # normal ops — all allowed, one HELD for approval
 python agents/rogue.py        # compromised agent — eight attack classes, all blocked
 python agents/benchmark.py    # latency + throughput numbers
-python -m pytest tests/ -q    # 87 tests, including the adversarial suite
+python -m pytest tests/ -q    # 89 tests, including the adversarial suite
 ```
 
 **Demo flow:** Reset → **Normal fleet** → click a DENY row for the control trace

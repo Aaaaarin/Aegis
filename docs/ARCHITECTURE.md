@@ -137,10 +137,29 @@ writes controls; an approver releases money; neither can do the other's job.
 | A stored payload in an agent field executing in the operator console | Every interpolated field is written as text, never markup |
 | The PEP itself being unavailable | Agents fail closed; a bounded, signed offline grant is the only alternative authority, and it is reconciled into the chain |
 
-## Latency note
+## Latency and concurrency, honestly
 
-Per-action overhead is p50 ~0.6 ms (full allow path incl. durable audit write).
-The pure policy+spend+risk decision is tens of microseconds; the audit write
-(SQLite WAL) is the rest. Throughput scales horizontally in production: multiple
-stateless gateway workers behind a load balancer sharing Redis counters and a
-Postgres/streaming audit sink.
+Per-action overhead is **p50 ~0.7 ms** on the full allow path, including FX
+normalization, the durable audit write and the ledger posting. The pure
+policy + spend + risk decision is tens of microseconds; SQLite is most of the
+rest. Reproduce it from the console's Benchmark button or `agents/benchmark.py`.
+
+Two things are worth stating rather than hiding:
+
+**The engine is single-threaded by design.** One lock serializes every decision
+so check-and-reserve is atomic, which means the sequential number above is the
+honest one and concurrent p99 degrades under a burst: 32 in-flight requests
+queue behind that lock. `decide()` now runs off the event loop
+(`run_in_threadpool`), so a burst of decisions no longer blocks the WebSocket
+feed and the admin API — before that fix the operator lost visibility exactly
+when volume spiked, which is the worst possible failure ordering.
+
+**Scaling is horizontal, not vertical.** Multiple stateless gateway workers
+behind a load balancer, sharing Redis counters and a Postgres or streaming audit
+sink. Both are the swap points named in the README; neither changes the pipeline.
+
+Two things were found by benchmarking and fixed rather than explained away: a
+single SQLite connection shared across threadpool workers returned
+partially-populated rows under load (each thread now owns its connection), and
+the per-request incident lookup plus Starlette's `BaseHTTPMiddleware` together
+cost more than the entire enforcement pipeline.

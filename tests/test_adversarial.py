@@ -293,6 +293,32 @@ def test_D4_counts_never_raises_on_an_unexpected_outcome(gw):
     assert gw.audit.counts()["total"] >= 2
 
 
+def test_D1_concurrent_decisions_stay_correct(tmp_db):
+    """The decision path runs on a threadpool now. Sharing one SQLite connection
+    across those threads returned partially-populated rows under load, which
+    surfaced as an agent identity lookup resolving to nothing. Each thread gets
+    its own connection; this asserts the caps still hold exactly under concurrency."""
+    import concurrent.futures as futures
+
+    # Human-in-the-loop off so the cap boundary is what is being measured, not
+    # the risk threshold, and so the result does not move with the wall clock.
+    gw = build_gateway(tmp_db, hitl=False, auto_quarantine_enabled=False)
+
+    def one(_):
+        return gw.decide(req("payroll-agent", "payment.send", amount=25_000,
+                             counterparty="employees", mcc="payroll")).outcome
+
+    with futures.ThreadPoolExecutor(max_workers=16) as pool:
+        outcomes = list(pool.map(one, range(40)))
+
+    allowed = sum(1 for o in outcomes if o == Outcome.ALLOW)
+    # The $750,000 daily cap divided by $25,000 is exactly 30 allowed payments,
+    # no more, whatever the interleaving.
+    assert allowed == 30, f"cap leaked or over-enforced under concurrency: {allowed}"
+    assert gw.spend.agent_spent("payroll-agent") == 750_000
+    assert gw.audit.verify_chain()["ok"], "concurrent writes must not break the chain"
+
+
 def test_D_idempotency_a_retry_never_charges_twice(gw):
     first = gw.decide(req(**BILLPAY, amount=1_000, request_id="inv-4471"))
     assert first.outcome == Outcome.ALLOW

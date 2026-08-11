@@ -56,6 +56,17 @@ ALLOWED_ORIGINS = ["http://127.0.0.1:8000", "http://localhost:8000"]
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     _build_state()
+    # The incident engine runs inside the decision, on a worker thread. Give it a
+    # way back onto the event loop so an opened incident reaches the console the
+    # moment it happens, without polling the incident table per request.
+    loop = asyncio.get_running_loop()
+
+    def announce(incident) -> None:
+        asyncio.run_coroutine_threadsafe(ws_manager.broadcast(
+            {"type": "incidents", "data": [i.model_dump(mode="json")
+                                           for i in S.incidents.open_incidents()]}), loop)
+
+    S.incidents.on_incident = announce
     if auth_mod.using_dev_secret():
         print("[aegis] WARNING: AEGIS_SECRET is unset, using the development pepper. "
               "Set it before any deployment.", flush=True)
@@ -203,12 +214,27 @@ def _build_state() -> None:
 # --------------------------------------------------------------------------
 # Middleware: body size cap
 # --------------------------------------------------------------------------
-@app.middleware("http")
-async def limit_body(request: Request, call_next):
-    length = request.headers.get("content-length")
-    if length and length.isdigit() and int(length) > MAX_BODY_BYTES:
-        return JSONResponse({"error": "request body too large"}, status_code=413)
-    return await call_next(request)
+class BodySizeLimit:
+    """Raw ASGI, deliberately. Starlette's BaseHTTPMiddleware wraps every request
+    in an anyio task group and a streaming bridge, which cost more per request
+    than the entire enforcement pipeline. On the hot path that overhead is the
+    product's headline number, so this stays a plain ASGI callable."""
+
+    def __init__(self, app, max_bytes: int):
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            for name, value in scope.get("headers", ()):
+                if name == b"content-length" and value.isdigit() and int(value) > self.max_bytes:
+                    await JSONResponse({"detail": "request body too large"},
+                                       status_code=413)(scope, receive, send)
+                    return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(BodySizeLimit, max_bytes=MAX_BODY_BYTES)
 
 
 # --------------------------------------------------------------------------
@@ -219,8 +245,12 @@ def _bearer(request: Request) -> str:
     return header[7:].strip() if header.lower().startswith("bearer ") else ""
 
 
-def current_agent(request: Request) -> str:
-    """The ONLY source of agent identity. `agent_id` in the body is ignored."""
+async def current_agent(request: Request) -> str:
+    """The ONLY source of agent identity. `agent_id` in the body is ignored.
+
+    Async on purpose: a sync dependency is dispatched to the threadpool by
+    FastAPI, and the lookup is an in-memory cache hit, so the handoff cost more
+    than the work."""
     token = _bearer(request)
     agent_id = S.authn.agent_from_token(token)
     if not agent_id:
@@ -349,9 +379,9 @@ async def agent_action(req: ActionRequest, agent_id: str = Depends(current_agent
     decision = await run_in_threadpool(S.gateway.decide, req)
     S.metrics.record(decision.latency_ms)
     await ws_manager.broadcast({"type": "decision", "data": decision.model_dump(mode="json")})
-    if S.incidents.open_incidents():
-        await ws_manager.broadcast({"type": "incidents", "data": [
-            i.model_dump(mode="json") for i in S.incidents.open_incidents()]})
+    # Incidents are pushed by the engine's callback when one actually opens.
+    # Querying the incident table on every action put a database round trip on
+    # the hot path to answer a question whose answer almost never changes.
     return decision
 
 
@@ -365,7 +395,7 @@ async def decision_detail(seq: int, request: Request):
             raise HTTPException(status_code=403, detail="not permitted")
     except HTTPException:
         # An agent may fetch the trace for its own decision, and nothing else.
-        agent_id = current_agent(request)
+        agent_id = await current_agent(request)
         rec = S.audit.record(seq)
         if rec is None or rec.agent_id != agent_id:
             raise HTTPException(status_code=404, detail="decision not found")
