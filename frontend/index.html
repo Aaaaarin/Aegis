@@ -41,6 +41,22 @@
     .badge-HOLD { background:#3a2a06; color:#fbbf24; }
     .field { background:var(--bg); border:1px solid var(--line); border-radius:6px; }
     ::-webkit-scrollbar{width:8px;height:8px}::-webkit-scrollbar-thumb{background:#2a3140;border-radius:8px}
+
+    /* Live feed: fixed viewport height so the card stops growing with the feed,
+       and its own slim scrollbar so it reads as one scrollable panel rather
+       than part of the page. Height is capped for laptop screens (short
+       viewports) and Firefox gets the equivalent thin/colored treatment. */
+    #feed {
+      max-height:min(58vh, 460px);
+      scrollbar-width:thin;
+      scrollbar-color:#333b49 transparent;
+    }
+    #feed::-webkit-scrollbar { width:6px; }
+    #feed::-webkit-scrollbar-track { background:transparent; }
+    #feed::-webkit-scrollbar-thumb {
+      background:#333b49; border-radius:8px; border:1px solid var(--card);
+    }
+    #feed::-webkit-scrollbar-thumb:hover { background:#454f60; }
     .pulse-halt { animation:ph 1.1s ease-in-out infinite; }
     @keyframes ph { 0%,100%{opacity:1} 50%{opacity:.55} }
     .drawer { position:fixed; top:0; right:0; height:100%; width:min(520px,92vw); z-index:60;
