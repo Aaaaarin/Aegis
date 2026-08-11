@@ -13,6 +13,7 @@ stops a crash loop from silently resuming a halted fleet.
 """
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import sqlite3
@@ -31,6 +32,10 @@ DEFAULT_DB = Path(os.environ.get("AEGIS_DB") or Path(__file__).with_name("aegis.
 # Bump when the on-disk shape changes in a way older files cannot satisfy.
 SCHEMA_VERSION = 2
 
+# Names for shared-cache in-memory databases. itertools.count is atomic under
+# the GIL and, unlike id(), never repeats within a process.
+_MEMORY_DB_SEQ = itertools.count(1)
+
 
 class Store:
     def __init__(self, path: str | Path = DEFAULT_DB):
@@ -39,13 +44,16 @@ class Store:
         self._local = threading.local()
         # A single sqlite3.Connection is NOT safe to share across threads, and the
         # decision path now runs on a threadpool. Sharing one connection returned
-        # partially-populated rows under concurrent load. Each thread gets its own
-        # connection to the file; an in-memory database cannot be shared that way,
-        # so it keeps one connection and serializes all access behind the lock.
+        # partially-populated rows under concurrent load, which surfaced as an
+        # agent identity lookup resolving to nothing. Every thread gets its own
+        # connection.
         self._memory = self.path == ":memory:"
         # An in-memory database is private to its connection unless it is opened
         # in shared-cache mode, so name it and keep one connection alive to own it.
-        self._dsn = (f"file:aegis-mem-{id(self)}?mode=memory&cache=shared"
+        # The name must be unique for the life of the process: id(self) is not,
+        # because CPython recycles addresses, and a recycled name silently
+        # reattaches a fresh Store to a previous one's data.
+        self._dsn = (f"file:aegis-mem-{next(_MEMORY_DB_SEQ)}?mode=memory&cache=shared"
                      if self._memory else self.path)
         self._keeper = self._connect() if self._memory else None
         self._migrate()
