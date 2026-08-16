@@ -34,7 +34,7 @@ For anything beyond a local demo, set `AEGIS_SECRET` in the environment before s
 
 ## 2. The mental model (say this first, in 20 seconds)
 
-Six AI agents (billpay, treasury, payroll, FX, procurement, plus a heartbeat/benchmark agent) each want to move money. None of them talk to a real bank API directly. **Every single action they take is an authenticated POST to Aegis first.** Aegis runs it through an ordered pipeline and returns **ALLOW**, **DENY**, or **HOLD** in about half a millisecond. Every outcome, good or bad, is written to a tamper-evident log and pushed live to this dashboard over WebSocket.
+Six AI agents carry a prospect from an application to an active card (application, decisioning, fulfilment, servicing, bill pay, dispute), with a payroll agent on the corporate track and a heartbeat/benchmark agent alongside. Each of them wants to act on a customer's account. None of them talk to a real bank API directly. **Every single action they take is an authenticated POST to Aegis first.** Aegis runs it through an ordered pipeline and returns **ALLOW**, **DENY**, or **HOLD** in about half a millisecond. Every outcome, good or bad, is written to a tamper-evident log and pushed live to this dashboard over WebSocket.
 
 That is the whole idea: **enforcement, not observation.** A bad payment never executes; it is not caught afterwards.
 
@@ -69,14 +69,38 @@ Every outcome is appended to the audit chain and broadcast to every open dashboa
 
 ## 4. The six agents (what is already loaded)
 
+They are ordered: each one hands the customer to the next, and the sequence is
+enforced rather than assumed.
+
 | Agent | Action | Per-txn cap | Daily cap | Per-category ceilings | Notes |
 |---|---|---|---|---|---|
-| **billpay-agent** | `payment.send` | $5,000 | $50,000 | utilities $20k · telecom $15k · saas $25k | Allow-listed counterparties only (ConEd, Verizon, AWS, Slack, Datadog), velocity 20/60s |
-| **treasury-agent** | `transfer.internal` | $250,000 | $2,000,000 | — | Only to ops / reserve / payroll internal accounts |
-| **payroll-agent** | `payment.send` | $25,000 | $750,000 | payroll $750k | Only the `payroll` category |
-| **fx-agent** | `fx.trade` | $100,000 | $1,000,000 | — | No counterparty restriction |
-| **procurement-agent** | `payee.create` + `payment.send` | $15,000 | $100,000 | saas / hardware / services $40k each | Onboards vendors and pays them, barred from `payment.approve` (see §6) |
+| **application-agent** | `identity.verify` · `bureau.pull` · `fraud.screen` | none | none | — | Reads PII, moves no money. Barred from `credit.decision`: the agent that screens you cannot be the one that grants you credit |
+| **decisioning-agent** | `credit.decision` | $50,000 | $2,000,000 | card_origination $2M | The amount is the credit line, so the daily cap is the fleet's origination budget. Barred from `fraud.screen` |
+| **fulfillment-agent** | `card.issue` · `downstream.provision` · `card.activate` | none | none | — | Moves no money and holds the most dangerous action. `card.activate` is gated on all seven downstream systems being ready (see §4b) |
+| **servicing-agent** | `account.update` · `autopay.enroll` · `credit.goodwill` | $250 | $1,000 | goodwill $1k | The smallest budget in the fleet, because it is the one an injected support ticket can reach. Velocity 10/60s |
+| **billpay-agent** | `payment.send` | $5,000 | $50,000 | card_statement $25k · utilities $20k · telecom $15k · saas $25k | Allow-listed counterparties only (Amex Card Services, ConEd, Verizon, AWS, Slack, Datadog), velocity 20/60s |
+| **dispute-agent** | `dispute.file` · `credit.provisional` | $10,000 | $150,000 | dispute $150k | Moves real money back to a cardmember. Barred from `dispute.approve` |
+| **payroll-agent** | `payment.send` | $40,000 | $750,000 | payroll $750k | The corporate-card track |
 | **heartbeat-agent** | `noop.ping` | none | none | — | Zero-value pings, exists to benchmark the full pipeline with no caps in the way |
+
+### 4b. Downstream readiness
+
+Seven systems must report ready before a card can transact, and the readiness
+gate denies `card.activate` until they do:
+
+`card_production` · `network_provisioning` · `credit_line_loaded` ·
+`wallet_token` · `rewards_enrollment` · `statement_cycle` · `fraud_profile`
+
+A card that goes live before the authorization host holds its credit line
+declines on the first swipe. No permission model and no spend cap catches that,
+because the agent had every right to activate the card and the action moved no
+money. It is still an enforcement failure, and it is the one control here where
+a DENY protects the customer rather than the bank.
+
+A system becomes ready only through an ALLOWed, audited `downstream.provision`
+action naming it. An agent cannot assert readiness; it has to pass every control
+first. Readiness is tracked per applicant, so one customer's finished setup
+cannot activate another's card.
 
 Fleet-wide cap across all agents: **$3,000,000/day**, editable live.
 
@@ -92,10 +116,12 @@ Each agent has its own bearer token, issued at first startup and written to `bac
 - **EMERGENCY STOP** — see §8.
 
 ### Run on stage (toolbar)
-Five scenario buttons and a reset. They run the same traffic as the command-line scripts, in-process, streaming to the feed. The stage needs no terminal.
+Seven scenario buttons, a link to the customer screen, and a reset. They run the same traffic as the command-line scripts, in-process, streaming to the feed. The stage needs no terminal.
 
-- **Normal fleet** — routine traffic, ending in one large transfer that is held.
-- **Rogue agent** — a compromised bill-pay agent tries eight different ways to move money.
+- **Normal fleet** — routine traffic across the journey, ending in one provisional credit that is held.
+- **Downstream down** — rewards enrolment is unavailable, so the card cannot activate. Run this with the customer screen open: they see "almost ready", not a broken card.
+- **Injected agent** — a prompt-injected servicing agent tries six ways to move money, then drains. Each of the six is refused by the control that binds on it. The drain burst is the attack the hard controls cannot see: $240 credits, just under the $250 ceiling, indistinguishable from this agent's day job. The risk supervisor is what catches them — near-ceiling amount plus a counterparty with no history scores over the hold threshold — so **$0 leaves and $720 of the $7,200 attempted freezes in the approval queue** until velocity binds and the agent auto-quarantines. Every frozen dollar is named in the chain. Say both numbers on stage; the summary line prints them, computed from the run.
+- **Over-blocked** — the controls are too tight and seven creditworthy applicants are denied. The summary prices it. This is the scenario a governance product is not supposed to run.
 - **Risk laundering** — the $1 warm-up attack, which used to work.
 - **Currency confusion** — 5,000 KWD against a $5,000 ceiling.
 - **Benchmark** — 500 governed decisions with p50/p95/p99.
@@ -111,7 +137,29 @@ Appears only when something is wrong. A burst of denials from one agent opens an
 Anything held lands here with its risk factors and a countdown. A hold escalates at half the timeout and **auto-denies** at the timeout, both recorded in the chain, so nothing sits in the queue forever. Approve and Reject are visible to everyone and only work for the approver role.
 
 ### Agent fleet and per-agent permissions
-One card per agent: allowed actions, separation-of-duties conflicts, the daily spend bar (neutral under 70%, amber above 70%, red above 90%), the per-category ceilings and how much of each is used, and Revoke / Restore. Revoking asks for a reason, which goes into the audit chain.
+One card per agent: allowed actions, separation-of-duties conflicts, the daily spend bar (neutral under 70%, amber above 70%, red above 90%), the per-category ceilings and how much of each is used, and Revoke / Restore. Revoking asks for a reason, which goes into the audit chain, and the confirmation first states what the revocation strands (see Blast radius, below).
+
+**Click any card** to open that agent's dossier.
+
+### Agent dossier (the second drawer)
+Every other panel in this console is a view onto *decisions* and answers "was this action allowed, and why". This is the only view onto an *actor*, and it answers the question a bank has to settle separately: should this agent hold this authority, at this cost, given what stops without it. Four sections, none of them declared anywhere, all of them computed from the enforcement chain:
+
+- **Authority** — every granted action against what the agent has actually done, with two findings called out. *Never used*: the grant exists and has never been exercised, which is the least-privilege finding a second line normally produces with a spreadsheet and a quarter's delay. *Always blocked*: attempted repeatedly and never once allowed, which means either the grant is wrong or a downstream control is.
+- **Behaviour** — ALLOW / DENY / HOLD counts, and the **binding control** on each denial, ranked. The binding control is the *first* check that failed, matching the fail-closed ordering in the decision trace. On the injected servicing agent this reads `revocation x23 · velocity x4 · grant x3 · mcc_allowlist x2 · max_amount x1`, which is the whole injection scenario told from the agent's side. Read it alongside the HOLD count in the same panel: the three HOLDs are the $720 of near-ceiling drain credits the risk supervisor froze for a human, and a histogram of denials alone would not show them. Latency here is Aegis's own enforcement overhead and is labelled as such; agent runtime is not measured and is not modeled.
+- **Economics** — value delivered, cost incurred, value blocked, cost per success, and this agent's share of fleet cost against its share of fleet value. Value books on an ALLOW; cost is incurred on every attempt, because a denied model call still bills. A held action that a human then approves is **one** attempt billed once, not two.
+- **Blast radius** — the stages this agent owns, the stages downstream that stall without them, and the applicants currently in flight who would stop. Walked from the journey's enforced prerequisite edges, so revoking fulfillment reaches autopay and the first statement two agents away.
+
+Recent decisions sit at the bottom, and clicking one opens its control trace.
+
+### Fleet economics
+Value delivered, cost incurred, **value blocked**, and net for the whole fleet, plus two flags. Blocked value is the only figure in the product that argues *against* tightening a control, which is exactly why it belongs in a governance tool.
+
+- **High value, over-blocked** — an agent's denials have crossed a dollar threshold of modeled value, with the binding control named. Denial *count* would be the wrong trigger: fifty blocked $12 screenings is noise and one blocked application is not.
+- **Low value, expensive** — an agent is taking a disproportionate share of fleet cost for a negligible share of fleet value, with a floor on attempts so one action cannot trip it.
+
+Click either flag to open the agent it names. Both are **governance alerts, not incidents**, and are rendered without color for that reason: neither means anything is broken.
+
+Unit economics are modeled assumptions, each declared with its reasoning in `backend/economics.py` and shown on the dossier next to the figures it produces. The counts they multiply are real decisions from the hash chain. Nothing here is a claim about anyone's book.
 
 ### Live action feed
 Every decision, newest first, streamed over the WebSocket. **Click any row** to open the decision trace (§5.1). Nothing in a row is rendered as markup: agent-supplied text is inserted as text, so a payload in an agent field is displayed, never executed.
@@ -154,7 +202,7 @@ Each agent's policy is declarative config with:
 - **`velocity`** — max N attempts per M seconds
 - **`caps.per_txn` / `caps.daily` / `caps.per_mcc`** — the spend ceilings, all compared in USD
 
-**Separation of duties, in two places.** Between agents: procurement-agent can `payee.create`, so it is barred from `payment.approve`, and a policy that tried to hold both is rejected when it is saved. Between humans: the person who authors a policy cannot activate it, and the person who authors the policy governing an agent cannot release that agent's held payments.
+**Separation of duties, in two places.** Between agents: application-agent can `fraud.screen`, so it is barred from `credit.decision`, and a policy that tried to hold both is rejected when it is saved. Without that pair, one compromised agent approves its own fraudulent application end to end and every individual action looks legitimate. Between humans: the person who authors a policy cannot activate it, and the person who authors the policy governing an agent cannot release that agent's held payments.
 
 **Default-deny:** an agent not in the policy set, or asking for an action it was never granted, is denied. Nothing is implicitly allowed.
 
@@ -173,7 +221,7 @@ Each agent's policy is declarative config with:
 | High-risk category | +20 | gambling / crypto / wire_intl / cash_advance / money_transfer |
 | Off-hours | +10 | local time before 6am or after 8pm |
 
-**"Established" means three things at once:** at least 3 prior payments, at least $5,000 of prior volume, and a relationship at least 24 hours old. All three are configurable and all three are read from durable history. This is what closes the laundering attack: a $1 warm-up payment used to shed the novelty penalty and turn an identical $248,000 transfer from HOLD into ALLOW in two requests. Now it does not.
+**"Established" means three things at once:** at least 3 prior payments, at least $5,000 of prior volume, and a relationship at least 24 hours old. All three are configurable and all three are read from durable history. This is what closes the laundering attack: a $1 warm-up payment used to shed the novelty penalty and turn an identical near-ceiling credit from HOLD into ALLOW in two requests. Now it does not.
 
 Score at or above the threshold (default 75) means HOLD even when every policy and cap check passed. That is the "large but legitimate-looking transfer" case.
 
@@ -210,14 +258,14 @@ Drop the risk threshold to 40 and apply, then run the fleet scenario and watch t
 
 ```bash
 python agents/fleet.py        # normal ops, one HOLD for approval
-python agents/rogue.py        # eight attack classes, each blocked by a different control
+python agents/rogue.py        # a prompt-injected servicing agent, $0 out, $720 frozen, then quarantined
 python agents/benchmark.py    # latency and throughput, writes docs/benchmark-results.json
 python -m pytest tests/ -q    # the full suite, including the adversarial probes
 ```
 
 The scripts read their bearer tokens from `backend/agent_tokens.json`. They still matter as proof that the gateway is a real network boundary rather than a function call inside a page.
 
-**Recommended demo order:** Reset → Normal fleet → click a DENY row to open the trace → Rogue agent (watch the incident open and quarantine) → Risk laundering → EMERGENCY STOP with a reason → try to approve the held payment and watch it refused → Simulate tamper + Verify integrity → Export → policy simulation if there is time.
+**Recommended demo order (two screens: console on the left, `/journey` on the right):** Reset → apply on the customer screen and watch every decision stream into the console → Downstream down, then click the DENY row to open the trace → file a dispute on the customer screen, approve the hold on the console, and watch the customer screen resolve a second later → Injected agent (the incident opens and quarantines, the customer sees nothing) → Over-blocked, for what the controls cost → EMERGENCY STOP with a reason → try to approve a held payment and watch it refused → Simulate tamper + Verify integrity → Export → policy simulation if there is time.
 
 ---
 

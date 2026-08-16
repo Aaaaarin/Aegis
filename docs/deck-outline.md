@@ -37,18 +37,53 @@ raises a cap live → effective next action. Visual: spend gauges.
 Big red button halts the fleet in ~0.01 ms. Hash-chained audit: alter one record,
 the chain breaks and we point to the exact row. Visual: the audit table + verify.
 
-**8 · LIVE DEMO (the centerpiece — 2 minutes, no terminal)**
-Everything below is a button in the console.
-1. Fleet runs — ALLOWs stream, gauges climb, balances move, one action HELD.
-2. Click a DENY row → the ordered control trace, PASS/FAIL, and the note that
-   nothing after the first failure ran. This is the slide judges retell.
-3. Rogue agent → eight attacks, eight different controls, and the fleet
-   quarantines the agent by itself.
-4. **EMERGENCY STOP** with a reason → then try to approve the payment already
+**8 · LIVE DEMO (the centerpiece — 3 minutes, two screens, no terminal)**
+Console on the left, the customer screen at `/journey` on the right.
+1. Apply on the customer screen. Nine stages run, and every one of them appears
+   on the console as a governed decision while the applicant reads plain
+   English. Same events, two audiences.
+2. **Downstream down** → rewards enrolment is unavailable, `card.activate` is
+   DENIED, and the customer sees "almost ready" rather than a card that would
+   decline on its first swipe. Say: the control plane knew the world was not
+   ready. Then click the DENY row for the ordered control trace, PASS/FAIL, and
+   the note that nothing after the first failure ran.
+3. File a dispute on the customer screen → it HOLDS → the applicant sits on a
+   review screen → approve it on the console → the customer resolves a second
+   later. **One screen approves, the other resolves. This is the beat judges
+   retell.**
+4. **Injected agent** → six attacks, each refused by the control that binds on
+   it, then a 30-credit drain at $240 — just under the $250 ceiling, which is
+   what a real drain does. Say both numbers out loud: **$0 got out, and $720 of
+   the $7,200 attempted froze in the approval queue** where a human decides.
+   The hard controls cannot see a near-ceiling credit that looks like the
+   agent's day job; the risk supervisor can — no payment history plus a
+   near-ceiling amount scores over the hold threshold — and velocity then binds
+   on the rest before the fleet quarantines the agent by itself. The customer
+   screen never flickers. Judges who work in security will ask what happens to
+   the frozen credits: they fail closed. A hold nobody answers expires as a
+   deny, and that expiry is in the chain too.
+5. **Over-blocked** → seven creditworthy applicants denied, $131,500 of credit
+   not extended, and the console names the binding control. Say: governance that
+   only tightens is a tax, and this is the only place in the stack that can
+   price it.
+5b. **The two agents, in depth.** Fleet economics raises both flags by itself:
+   decisioning is *high value, over-blocked*; servicing is *low value, expensive*
+   at 70% of fleet cost for 0% of fleet value. Click either one for its
+   **dossier**. On servicing, three things land in ten seconds: `account.update`
+   granted and **never used** (a least-privilege finding, computed not claimed);
+   the binding-control histogram `revocation x23 · velocity x4 · grant x3 ·
+   mcc_allowlist x2 · max_amount x1` beside its three HOLDs, which is the
+   injection story told from the agent's side, frozen drain included; and the
+   **blast radius**, "revoking this agent stalls autopay
+   and the first statement, and Maya Chandra stops where she is." Say: every
+   other panel here answers *was this allowed*. This one answers *should this
+   agent exist, with this authority, at this cost* — and only the control plane
+   can, because it is the only thing that sees the denied actions too.
+6. **EMERGENCY STOP** with a reason → then try to approve a payment already
    held. It is refused, and the refusal is in the chain. This is the beat that
    answers "does your kill switch actually stop money?"
-5. Simulate tamper → the row turns red → Verify integrity names the record.
-6. If there is time: halve a cap in the policy editor and Simulate first —
+7. Simulate tamper → the row turns red → Verify integrity names the record.
+8. If there is time: halve a cap in the policy editor and Simulate first —
    "this change would have denied 2 payments totalling $8,000."
 
 **8b · Personas (30 seconds, optional)**
@@ -57,8 +92,8 @@ approver: the cap fields are dead. Separation of duties between humans, enforced
 by the server, not by convention.
 
 **9 · It's measured, not hand-waved**
-Enforcement overhead **p50 ~0.6 ms** per action, reproducible from the console.
-Kill-switch flip ~0.01 ms. **89 automated tests**, and the number that matters:
+Enforcement overhead **p50 ~0.7 ms** per action, reproducible from the console.
+Kill-switch flip ~0.01 ms. **113 automated tests**, and the number that matters:
 an adversarial suite that replays **twelve enforcement bypasses we found in our
 own build** and asserts every one is closed. Say it plainly: we attacked this
 ourselves and wrote the attacks down. Visual: the benchmark bar + the adversarial

@@ -7,13 +7,21 @@ happens once, at the front of the pipeline, and the normalized figure is what
 every downstream control and the audit record use.
 
 Rates live in the `fx_rates` table so an operator can correct one without a
-deploy. There is deliberately no live rate feed: an unavailable rate must never
-turn into a permissive default, so a missing rate is a DENY, not a guess. The
-production step is a rate source with staleness bounds behind `RateSource`.
+deploy. `RateSource` refreshes them from a live feed and persists each fetch as
+last-known-good, so a network outage falls back to the last good rate rather
+than a stale deploy-time constant. The fail-closed contract is unchanged: a
+refresh failure never drops or zeroes a rate, and a currency with no rate at
+all is still a DENY (MissingRate), never a permissive guess. The live feed only
+updates currencies already in DEFAULT_RATES, so an unknown currency stays a
+DENY and never becomes permissive by arriving in an API response.
 """
 from __future__ import annotations
 
+import asyncio
+import sys
 from typing import Optional
+
+import httpx
 
 # USD per one unit of the currency. Static demo table; the store overrides it.
 DEFAULT_RATES: dict[str, float] = {
@@ -64,3 +72,86 @@ class FXTable:
 
     def as_dict(self) -> dict[str, float]:
         return dict(self._rates)
+
+
+# open.er-api.com returns units-per-USD with no API key: {"result":"success",
+# "rates":{"EUR":0.92,...}}. usd_per_unit is the reciprocal.
+_FEED_URL = "https://open.er-api.com/v6/latest/USD"
+_FEED_TIMEOUT = 10.0
+
+
+class RateSource:
+    """Live USD-per-unit refresher with a last-known-good fallback.
+
+    Fetches USD as the base for the currencies already in DEFAULT_RATES,
+    persists each rate through the store, and updates a live FXTable so the
+    running gateway sees new rates without a restart. Every failure path leaves
+    existing rates untouched and never raises out to the caller, so an outage
+    degrades to the last good rate instead of dropping enforcement.
+    """
+
+    def __init__(self, url: str = _FEED_URL, timeout: float = _FEED_TIMEOUT):
+        self._url = url
+        self._timeout = timeout
+
+    def refresh_once(self, fx_table: FXTable, store) -> bool:
+        """Fetch once and apply. Returns True if at least one rate updated,
+        False on any failure or an empty result. Never raises."""
+        rates = self._fetch()
+        if rates is None:
+            return False
+        updated = 0
+        try:
+            for currency in DEFAULT_RATES:
+                per_usd = rates.get(currency)
+                # Only a positive number is a rate. A missing or bad value
+                # leaves the cached rate in place; it never zeroes one out.
+                if not isinstance(per_usd, (int, float)) or per_usd <= 0:
+                    continue
+                usd_per_unit = 1.0 / float(per_usd)
+                store.save_rate(currency, usd_per_unit)
+                fx_table.set_rate(currency, usd_per_unit)
+                updated += 1
+        except Exception as exc:  # a store or table error must not crash the loop
+            _warn(f"live FX apply failed ({exc!r}); keeping last-known-good rates")
+            return False
+        return updated > 0
+
+    async def run(self, interval_seconds: int, fx_table: FXTable, store,
+                  stop_event: asyncio.Event) -> None:
+        """Refresh on the interval until stop_event is set. The fetch runs on a
+        worker thread so a slow feed never blocks the event loop, and a set
+        stop_event wakes the sleep immediately for a clean shutdown."""
+        while not stop_event.is_set():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=interval_seconds)
+            except asyncio.TimeoutError:
+                pass
+            if stop_event.is_set():
+                break
+            await asyncio.to_thread(self.refresh_once, fx_table, store)
+
+    def _fetch(self) -> Optional[dict]:
+        """Return the units-per-USD map, or None (with one warning) on any
+        network, status, JSON or shape failure."""
+        try:
+            resp = httpx.get(self._url, timeout=self._timeout)
+            resp.raise_for_status()
+            payload = resp.json()
+        except Exception as exc:
+            _warn(f"live FX fetch failed ({exc!r}); keeping last-known-good rates")
+            return None
+        if not isinstance(payload, dict) or payload.get("result") != "success":
+            _warn("live FX response was not a success result; "
+                  "keeping last-known-good rates")
+            return None
+        rates = payload.get("rates")
+        if not isinstance(rates, dict):
+            _warn("live FX response carried no rates map; "
+                  "keeping last-known-good rates")
+            return None
+        return rates
+
+
+def _warn(message: str) -> None:
+    print(f"[aegis] fx: {message}", file=sys.stderr, flush=True)

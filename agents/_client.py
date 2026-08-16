@@ -9,12 +9,13 @@ sending someone else's id in the body changes nothing at all.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
 import httpx
 
-BASE = "http://127.0.0.1:8000"
+BASE = os.environ.get("AEGIS_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
 TOKENS_FILE = Path(__file__).resolve().parent.parent / "backend" / "agent_tokens.json"
 
 _COLOR = {"ALLOW": "\033[92m", "DENY": "\033[91m", "HOLD": "\033[93m"}
@@ -44,13 +45,13 @@ def _headers(agent_id: str) -> dict[str, str]:
 def act(client: httpx.Client, agent_id: str, action: str, *, amount: float = 0.0,
         counterparty: str | None = None, mcc: str | None = None,
         currency: str = "USD", as_agent: str | None = None,
-        request_id: str | None = None) -> dict:
+        request_id: str | None = None, metadata: dict | None = None) -> dict:
     """`as_agent` is the identity in the request BODY, used to demonstrate that a
     spoofed id is ignored. Authentication always uses `agent_id`'s token."""
     r = client.post(f"{BASE}/v1/agent/action", headers=_headers(agent_id), json={
         "agent_id": as_agent or agent_id, "action": action, "amount": amount,
         "counterparty": counterparty, "mcc": mcc, "currency": currency,
-        "request_id": request_id,
+        "request_id": request_id, "metadata": metadata or {},
     })
     if r.status_code in (401, 403, 422, 429):
         return {"outcome": "DENY", "agent_id": agent_id, "action": action,

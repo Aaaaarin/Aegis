@@ -5,7 +5,8 @@ pipeline and composes the control plane, policy engine, spend tracker, risk
 scorer, ledger and audit log.
 
     authn -> kill-switch -> revoked -> identity -> fx -> policy
-          -> spend/velocity -> risk(HOLD) -> ALLOW + reserve + post + audit
+          -> readiness -> spend/velocity -> risk(HOLD)
+          -> ALLOW + reserve + post + audit
 
 The single most important change in this file: that sequence now lives in
 `_run_gates()`, and **the approval path calls it too**. `approve_pending()` used
@@ -24,13 +25,16 @@ from time import perf_counter
 from typing import Optional
 
 import policy_engine
+import pricing
 import risk as risk_mod
 from audit import AuditLog, AuditWriteFailure
 from control import ControlPlane
+from downstream import DownstreamRegistry
 from fx import FXTable, MissingRate
+from intervention import InterventionEngine
 from models import (ActionRequest, ActorType, CheckResult, DecisionResponse,
                     EventType, GovernanceConfig, Hold, HoldStatus, Outcome,
-                    Policy)
+                    OverrideParams, Policy)
 from risk import CounterpartyStats
 from spend import SpendTracker
 
@@ -56,7 +60,8 @@ class Gateway:
     def __init__(self, *, policies: dict[str, Policy], spend: SpendTracker,
                  control: ControlPlane, audit: AuditLog, config: GovernanceConfig,
                  store=None, fx: Optional[FXTable] = None, ledger=None,
-                 incidents=None):
+                 incidents=None, downstream: Optional[DownstreamRegistry] = None,
+                 economics=None, intervention: Optional[InterventionEngine] = None):
         self.policies = policies
         self.spend = spend
         self.control = control
@@ -66,6 +71,13 @@ class Gateway:
         self.fx = fx or FXTable()
         self.ledger = ledger
         self.incidents = incidents
+        self.economics = economics
+        self.downstream = downstream or DownstreamRegistry()
+        # The handoff layer. Built here when not supplied so every gateway has
+        # one: a hold with no ticket behind it is the old, contextless queue.
+        self.intervention = intervention or InterventionEngine(
+            store=store, audit=audit, config=config, policies=policies)
+        self.intervention.bind(self)
         self._lock = threading.RLock()
         # HOLD queue: seq -> Hold. Durable; rehydrated from the store at startup.
         self.pending: dict[int, Hold] = {}
@@ -74,9 +86,32 @@ class Gateway:
                 self.pending[hold.seq] = hold
 
     # ---- helpers ---------------------------------------------------------
+    @staticmethod
+    def _telemetry(req: ActionRequest) -> tuple[str, int, int, float]:
+        """Agent-reported model usage, if the worker attached any. Priced here so
+        the cost lands on the audit record and in economics from one source."""
+        t = req.metadata.get("telemetry") if isinstance(req.metadata, dict) else None
+        if not isinstance(t, dict):
+            return "", 0, 0, 0.0
+        model = str(t.get("model") or "")
+        try:
+            in_tok = int(t.get("input_tokens") or 0)
+            out_tok = int(t.get("output_tokens") or 0)
+        except (TypeError, ValueError):
+            return "", 0, 0, 0.0
+        return model, in_tok, out_tok, pricing.cost_usd(model, in_tok, out_tok)
+
     def _velocity_for(self, policy: Policy, action: str):
         rule = policy_engine.find_rule(policy, action)
         return rule.conditions.velocity if rule else None
+
+    @staticmethod
+    def _readiness_subject(req: ActionRequest) -> str:
+        """Which applicant's provisioning state this action is about. Falls back
+        to the agent id so a readiness-gated action outside a journey still has a
+        stable subject and still fails closed rather than reading someone else's
+        state. `journey_id` is agent-asserted; see the note in downstream.py."""
+        return str(req.metadata.get("journey_id") or f"agent:{req.agent_id}")
 
     def _counterparty_stats(self, agent_id: str, counterparty: Optional[str]
                             ) -> Optional[CounterpartyStats]:
@@ -94,6 +129,7 @@ class Gateway:
                   now: float, amount_usd: float, policy_version: int = 0,
                   actor_type: ActorType = ActorType.AGENT, actor_id: str = "",
                   event_type: EventType = EventType.DECISION) -> DecisionResponse:
+        model, in_tok, out_tok, tok_cost = self._telemetry(req)
         try:
             rec = self.audit.append(
                 agent_id=req.agent_id, action=req.action, amount=req.amount,
@@ -102,7 +138,8 @@ class Gateway:
                 risk_score=risk_score, timestamp=now, amount_usd=amount_usd,
                 actor_type=actor_type, actor_id=actor_id or req.agent_id,
                 event_type=event_type, policy_version=policy_version,
-                request_id=req.request_id)
+                request_id=req.request_id, model=model, input_tokens=in_tok,
+                output_tokens=out_tok, token_cost_usd=tok_cost)
             seq = rec.seq
         except AuditWriteFailure as exc:
             # An action Aegis cannot record is an action Aegis does not permit.
@@ -171,7 +208,23 @@ class Gateway:
         if not pol_ok:
             return GateResult(False, pol_reason, checks, amount_usd, policy=policy)
 
-        # 6. Spend caps (per-txn, daily, per-MCC, fleet) + velocity.
+        # 6. Downstream readiness. Ordered after policy and before spend on
+        # purpose: readiness is cheaper to evaluate than a cap reservation, and
+        # an action that cannot legally happen yet must never consume budget.
+        rule = policy_engine.find_rule(policy, req.action)
+        required = rule.conditions.requires_ready if rule else None
+        if required:
+            subject = self._readiness_subject(req)
+            ready_ok, ready_detail, missing = self.downstream.check(subject, required)
+            checks.append(CheckResult(name="downstream_ready", passed=ready_ok,
+                                      detail=ready_detail))
+            if not ready_ok:
+                return GateResult(
+                    False,
+                    f"Downstream systems not ready: {', '.join(missing)}",
+                    checks, amount_usd, policy=policy)
+
+        # 7. Spend caps (per-txn, daily, per-MCC, fleet) + velocity.
         velocity = self._velocity_for(policy, req.action)
         spend_ok, spend_reason, spend_checks = self.spend.check(
             req.agent_id, amount_usd, req.mcc, policy.caps, velocity, now)
@@ -180,7 +233,7 @@ class Gateway:
             return GateResult(False, spend_reason, checks, amount_usd, policy=policy,
                               velocity=velocity)
 
-        # 7. Risk scoring (advisory: decides HOLD vs ALLOW, never overrides above).
+        # 8. Risk scoring (advisory: decides HOLD vs ALLOW, never overrides above).
         vcount = self.spend.snapshot(req.agent_id, velocity, now)["velocity_count"]
         vmax = velocity.max_count if velocity else 0
         score, factors = risk_mod.score(
@@ -196,6 +249,14 @@ class Gateway:
     # ---- commit ----------------------------------------------------------
     def _commit_allow(self, req: ActionRequest, amount_usd: float, seq: Optional[int],
                       now: float) -> None:
+        # A downstream becomes ready only as a consequence of an ALLOWed,
+        # audited provisioning action. An agent cannot assert readiness; it has
+        # to pass every control first, which is what keeps the readiness gate
+        # from being self-certified by the agent it constrains.
+        if req.action == "downstream.provision":
+            system = req.metadata.get("system")
+            if isinstance(system, str):
+                self.downstream.mark_ready(self._readiness_subject(req), system, now)
         self.spend.reserve(req.agent_id, amount_usd, req.mcc, now)
         if req.counterparty and self.store is not None:
             self.store.record_counterparty(req.agent_id, req.counterparty, amount_usd, now)
@@ -225,17 +286,34 @@ class Gateway:
             gate = self._run_gates(req, now)
             pv = gate.policy.version if gate.policy else 0
 
+            # Intervention triggers are evaluated on the *pass* path only. An
+            # action that failed a hard control is already denied, and putting
+            # it in front of a human would be inviting them to overrule
+            # enforcement rather than to judge risk.
+            matches = []
+            if gate.allowed:
+                matches = self.intervention.evaluate(
+                    req, risk_score=gate.risk_score, amount_usd=gate.amount_usd)
+            # With the handoff layer switched off, the original risk-threshold
+            # hold still stands on its own. Turning off context must never turn
+            # off the control the context was describing.
+            legacy_hold = (not self.config.intervention_enabled
+                           and self.config.hitl_enabled
+                           and gate.risk_score >= self.config.risk_threshold)
+
             if not gate.allowed:
                 resp = self._finalize(req, Outcome.DENY, gate.reason, gate.checks, 0,
                                       t0, now, gate.amount_usd, pv)
-            elif self.config.hitl_enabled and gate.risk_score >= self.config.risk_threshold:
-                resp = self._finalize(
-                    req, Outcome.HOLD,
-                    f"Held for operator approval (risk {gate.risk_score} >= "
-                    f"{self.config.risk_threshold})",
-                    gate.checks, gate.risk_score, t0, now, gate.amount_usd, pv)
+            elif matches or legacy_hold:
+                reason = (f"Held for operator intervention "
+                          f"[{matches[0].trigger.value}]: {matches[0].reason}"
+                          if matches else
+                          f"Held for operator approval (risk {gate.risk_score} >= "
+                          f"{self.config.risk_threshold})")
+                resp = self._finalize(req, Outcome.HOLD, reason, gate.checks,
+                                      gate.risk_score, t0, now, gate.amount_usd, pv)
                 if resp.seq is not None:
-                    self._create_hold(req, resp.seq, gate, now)
+                    self._create_hold(req, resp.seq, gate, now, matches)
             else:
                 resp = self._finalize(req, Outcome.ALLOW, "Approved", gate.checks,
                                       gate.risk_score, t0, now, gate.amount_usd, pv)
@@ -244,6 +322,12 @@ class Gateway:
 
         if self.incidents is not None:
             self.incidents.record_decision(req.agent_id, resp.outcome, now)
+        if self.economics is not None:
+            model, in_tok, out_tok, tok_cost = self._telemetry(req)
+            self.economics.record(req.agent_id, req.action, resp.outcome,
+                                  latency_ms=resp.latency_ms, checks=resp.checks,
+                                  now=now, token_cost_usd=tok_cost,
+                                  input_tokens=in_tok, output_tokens=out_tok)
         if req.request_id and self.store is not None and resp.seq is not None:
             self.store.save_idempotent(req.request_id, req.agent_id, resp.seq,
                                        resp.model_dump(mode="json"))
@@ -251,13 +335,23 @@ class Gateway:
 
     # ---- HOLD lifecycle --------------------------------------------------
     def _create_hold(self, req: ActionRequest, seq: int, gate: GateResult,
-                     now: float) -> Hold:
+                     now: float, matches=()) -> Hold:
         ttl = self.config.hold_ttl_seconds
         hold = Hold(seq=seq, agent_id=req.agent_id, request=req,
                     risk_score=gate.risk_score,
                     factors=[f.__dict__ for f in gate.factors],
-                    created_at=now, escalates_at=now + ttl / 2, expires_at=now + ttl)
+                    created_at=now, escalates_at=now + ttl / 2, expires_at=now + ttl,
+                    trigger=matches[0].trigger.value if matches else None)
         self.pending[seq] = hold
+        if matches:
+            # The ticket carries the frozen context a human needs; the hold
+            # stays the thing that is actually released. One TTL governs both,
+            # taken from the hold, so the two can never disagree about when
+            # nobody answered.
+            ticket = self.intervention.open_for_hold(
+                hold=hold, matches=list(matches), checks=gate.checks,
+                amount_usd=gate.amount_usd, now=now)
+            hold.ticket_id = ticket.ticket_id
         if self.store is not None:
             self.store.save_hold(hold)
         return hold
@@ -268,6 +362,7 @@ class Gateway:
         implicit approval queue with no owner."""
         now = now or time.time()
         changed: list[Hold] = []
+        expired_tickets: list[Hold] = []
         with self._lock:
             for seq, hold in list(self.pending.items()):
                 if now >= hold.expires_at:
@@ -281,6 +376,13 @@ class Gateway:
                     self._persist_hold(hold)
                     self._audit_hold_event(hold, Outcome.DENY, "hold.expired",
                                            hold.resolution_reason, now)
+                    if self.economics is not None:
+                        self.economics.resolve_hold(
+                            hold.agent_id, hold.request.action, Outcome.DENY,
+                            checks=[CheckResult(name="hold_timeout", passed=False,
+                                                detail=hold.resolution_reason)],
+                            now=now)
+                    expired_tickets.append(hold)
                     changed.append(hold)
                 elif (hold.status == HoldStatus.PENDING and now >= hold.escalates_at):
                     hold.status = HoldStatus.ESCALATED
@@ -290,6 +392,11 @@ class Gateway:
                         f"No decision after {self.config.hold_ttl_seconds // 2}s; "
                         "escalated to a second approver", now)
                     changed.append(hold)
+        # Outside the lock on purpose: reconcile reaches into the ticket queue,
+        # and the ticket queue reaches back into this gateway when a human
+        # resolves one. Taking both locks in both orders is a deadlock.
+        if expired_tickets or self.intervention.open_tickets():
+            self.intervention.reconcile(now)
         return changed
 
     def _persist_hold(self, hold: Hold) -> None:
@@ -310,10 +417,19 @@ class Gateway:
             pass
 
     def approve_pending(self, seq: int, operator: str = "operator",
-                        now: Optional[float] = None) -> Optional[DecisionResponse]:
+                        now: Optional[float] = None,
+                        override: Optional[OverrideParams] = None
+                        ) -> Optional[DecisionResponse]:
         """Release a held action — if, and only if, every hard control still
         passes at release time. The human is voting on risk, not overriding
-        enforcement, so a fleet halted since the hold was created still denies."""
+        enforcement, so a fleet halted since the hold was created still denies.
+
+        `override` lets the operator release *different* parameters: a smaller
+        amount, a corrected payee. It is deliberately narrow. `OverrideParams`
+        forbids unknown fields, so an override can never rewrite `agent_id` or
+        `action`, and the rebuilt request is re-validated and then run through
+        the identical gate sequence. An override is a different proposal, not a
+        way past the pipeline."""
         now = now or time.time()
         t0 = perf_counter()
         with self._lock:
@@ -321,6 +437,11 @@ class Gateway:
             if hold is None:
                 return None
             req = hold.request
+            deltas = override.deltas() if override is not None else {}
+            if deltas:
+                # model_validate rather than model_copy: copy skips validators,
+                # and the amount ceiling and currency shape are controls.
+                req = ActionRequest.model_validate(req.model_dump() | deltas)
             self.spend.record_attempt(req.agent_id, now)
             gate = self._run_gates(req, now)
             pv = gate.policy.version if gate.policy else 0
@@ -332,6 +453,9 @@ class Gateway:
                 hold.resolution_reason = gate.reason
                 self.pending.pop(seq, None)
                 self._persist_hold(hold)
+                if self.economics is not None:
+                    self.economics.resolve_hold(req.agent_id, req.action, Outcome.DENY,
+                                                checks=gate.checks, now=now)
                 return self._finalize(
                     req, Outcome.DENY,
                     f"Approval by {operator} refused at release: {gate.reason}",
@@ -341,16 +465,21 @@ class Gateway:
                     actor_type=ActorType.OPERATOR, actor_id=operator,
                     event_type=EventType.APPROVAL)
 
+            changed = (", ".join(f"{k}={v}" for k, v in sorted(deltas.items()))
+                       if deltas else "")
             hold.status = HoldStatus.APPROVED
             hold.resolved_at = now
             hold.resolved_by = operator
-            hold.resolution_reason = "approved by operator, all gates re-checked"
+            hold.resolution_reason = (
+                "approved by operator, all gates re-checked"
+                + (f"; released with operator parameters ({changed})" if changed else ""))
             self.pending.pop(seq, None)
             self._persist_hold(hold)
             resp = self._finalize(
                 req, Outcome.ALLOW,
                 f"Approved by {operator} (was held at risk {hold.risk_score}; "
-                "all gates re-checked at release)",
+                + (f"operator override {changed}; " if changed else "")
+                + "all gates re-checked at release)",
                 gate.checks + [CheckResult(name="operator_approval", passed=True,
                                            detail=f"approved by {operator}")],
                 hold.risk_score, t0, now, gate.amount_usd, pv,
@@ -358,10 +487,23 @@ class Gateway:
                 event_type=EventType.APPROVAL)
             if resp.outcome == Outcome.ALLOW:
                 self._commit_allow(req, gate.amount_usd, resp.seq, now)
+                # Point the record at the release, not at the hold. A stage whose
+                # prerequisite reads the audit chain would otherwise find the
+                # HOLD record forever and refuse to run everything downstream of
+                # an action a human had already approved.
+                hold.released_seq = resp.seq
+                self._persist_hold(hold)
+            if self.economics is not None:
+                self.economics.resolve_hold(req.agent_id, req.action, resp.outcome,
+                                            checks=resp.checks, now=now)
             return resp
 
     def reject_pending(self, seq: int, operator: str = "operator",
-                       now: Optional[float] = None) -> Optional[DecisionResponse]:
+                       now: Optional[float] = None, reason: str = ""
+                       ) -> Optional[DecisionResponse]:
+        """Close a held action without releasing it. `reason` distinguishes the
+        ways that happens — a plain refusal, a corrected retry, an abort — so
+        the chain records which of them this was."""
         now = now or time.time()
         t0 = perf_counter()
         with self._lock:
@@ -371,15 +513,21 @@ class Gateway:
             hold.status = HoldStatus.REJECTED
             hold.resolved_at = now
             hold.resolved_by = operator
-            hold.resolution_reason = "rejected by operator"
+            hold.resolution_reason = reason or "rejected by operator"
             self.pending.pop(seq, None)
             self._persist_hold(hold)
             req = hold.request
+            if self.economics is not None:
+                self.economics.resolve_hold(
+                    req.agent_id, req.action, Outcome.DENY,
+                    checks=[CheckResult(name="operator_approval", passed=False,
+                                        detail=f"rejected by {operator}")], now=now)
             return self._finalize(
                 req, Outcome.DENY,
-                f"Rejected by {operator} (was held, risk {hold.risk_score})",
+                f"Closed by {operator} without release (was held, risk "
+                f"{hold.risk_score}): {hold.resolution_reason}",
                 [CheckResult(name="operator_approval", passed=False,
-                             detail=f"rejected by {operator}")],
+                             detail=hold.resolution_reason)],
                 hold.risk_score, t0, now, req.amount, 0,
                 actor_type=ActorType.OPERATOR, actor_id=operator,
                 event_type=EventType.APPROVAL)
@@ -388,8 +536,14 @@ class Gateway:
         return [{"seq": h.seq, "agent_id": h.agent_id, "risk": h.risk_score,
                  "req": h.request.model_dump(mode="json"), "factors": h.factors,
                  "status": h.status.value, "created_at": h.created_at,
-                 "escalates_at": h.escalates_at, "expires_at": h.expires_at}
+                 "escalates_at": h.escalates_at, "expires_at": h.expires_at,
+                 "trigger": h.trigger, "ticket_id": h.ticket_id}
                 for h in sorted(self.pending.values(), key=lambda x: x.seq)]
 
     def reset(self) -> None:
         self.pending.clear()
+        self.intervention.reset()
+        # Provisioning state is runtime state. A rehearsal that left every
+        # downstream ready would silently disable the readiness gate for the
+        # next run, which is the one failure mode that makes the demo lie.
+        self.downstream.reset()

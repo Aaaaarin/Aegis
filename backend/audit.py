@@ -85,7 +85,9 @@ class AuditLog:
                timestamp: Optional[float] = None, amount_usd: float = 0.0,
                actor_type: ActorType = ActorType.AGENT, actor_id: str = "",
                event_type: EventType = EventType.DECISION, policy_version: int = 0,
-               request_id: Optional[str] = None) -> AuditRecord:
+               request_id: Optional[str] = None, model: str = "",
+               input_tokens: int = 0, output_tokens: int = 0,
+               token_cost_usd: float = 0.0) -> AuditRecord:
         with self._lock:
             base = {
                 "seq": self._next_seq,
@@ -108,8 +110,13 @@ class AuditLog:
                 "request_id": request_id,
                 "prev_hash": self._last_hash,
             }
+            # Covered by the hash only through _HASHED_FIELDS, which deliberately
+            # excludes token telemetry: the chain proves the decision, not the
+            # agent's model spend.
             base["hash"] = compute_hash(base)
-            record = AuditRecord(**base)
+            record = AuditRecord(**base, model=model, input_tokens=input_tokens,
+                                 output_tokens=output_tokens,
+                                 token_cost_usd=token_cost_usd)
             try:
                 self._store.append_audit(record)
             except Exception as exc:                # durability is the control

@@ -10,6 +10,13 @@ from pathlib import Path
 _TMP = Path(tempfile.mkdtemp(prefix="aegis-tests-"))
 os.environ["AEGIS_DB"] = str(_TMP / "test.db")
 os.environ.setdefault("AEGIS_SECRET", "test-pepper")
+# Pin the rest of the environment so a developer's .env can never leak into the
+# suite: an empty AEGIS_DATABASE_URL falls back to the AEGIS_DB temp file above
+# (tests must not hit a real Postgres), and demo mode stays available because
+# the scenario suite exercises the rehearsal endpoints.
+os.environ["AEGIS_DATABASE_URL"] = ""
+os.environ["AEGIS_ENV"] = "dev"
+os.environ["AEGIS_DEMO_MODE"] = "1"
 
 import pytest  # noqa: E402
 
@@ -26,9 +33,14 @@ from spend import SpendTracker  # noqa: E402
 from store import Store  # noqa: E402
 
 
-def build_gateway(db_path=":memory:", fleet_cap=3_000_000, threshold=75, hitl=True,
-                  **config_kw):
-    """A complete, wired gateway on its own database."""
+def build_gateway(db_path=":memory:", fleet_cap=3_000_000, threshold=None, hitl=True,
+                  economics=None, **config_kw):
+    """A complete, wired gateway on its own database.
+
+    `threshold` defaults to the shipped value rather than a literal, so the
+    suite exercises the configuration the server actually runs. A test that
+    needs a specific threshold still passes one explicitly."""
+    threshold = seed_config().risk_threshold if threshold is None else threshold
     store = Store(db_path)
     policies = {p.agent_id: p for p in seed_policies()}
     if store.is_empty():
@@ -46,9 +58,13 @@ def build_gateway(db_path=":memory:", fleet_cap=3_000_000, threshold=75, hitl=Tr
     audit = AuditLog(store)
     ledger = Ledger(store)
     incidents = IncidentEngine(store, control, audit, config)
+    if economics is not None:
+        # A restart rebuilds the tallies from the chain, so a gateway pointed at
+        # an existing database starts with the economics that database implies.
+        economics.rebuild(audit.query(limit=200_000))
     return Gateway(policies=policies, spend=spend, control=control, audit=audit,
                    config=config, store=store, fx=FXTable(), ledger=ledger,
-                   incidents=incidents)
+                   incidents=incidents, economics=economics)
 
 
 def req(agent_id, action, **kw):

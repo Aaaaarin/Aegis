@@ -26,6 +26,16 @@ function el(tag, cls, text) {
   return node;
 }
 function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
+// Write a value and pulse it once if it actually changed. On a projector, the
+// pulse is what turns "the number is different now" into a visible event.
+function setVal(node, text) {
+  text = String(text);
+  if (node.textContent === text) return;
+  node.textContent = text;
+  node.classList.remove("tick");
+  void node.offsetWidth;               // restart the animation
+  node.classList.add("tick");
+}
 function badge(outcome) {
   return el("span", `px-1.5 py-0.5 rounded text-[11px] font-bold badge-${outcome}`, outcome);
 }
@@ -167,6 +177,95 @@ function pushFeed(d) {
   while (feed.childElementCount > 200) feed.removeChild(feed.lastChild);
 }
 
+// -------------------------------------------------------------- backend writes
+// The feed above says what was decided. This log says what each event
+// physically changed in the database: a task queue insert, a worker claim, an
+// audit chain append with its hash, a ledger posting with the balance it left.
+// Segments are [text, cssColor|null]; outcome words keep the decision palette,
+// everything else stays monochrome.
+const OUTCOME_COLOR = { ALLOW: "var(--ok)", DENY: "var(--deny)", HOLD: "var(--hold)" };
+const money2 = (n) => "$" + Number(n || 0).toLocaleString("en-US",
+  { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const pad4 = (n) => String(n ?? 0).padStart(4, "0");
+
+function sysLog(table, segments) {
+  $("syslogEmpty").classList.add("hidden");
+  const row = el("div", "flex items-baseline gap-2.5");
+  const t = el("span", "shrink-0", new Date().toLocaleTimeString("en-GB"));
+  t.style.color = "var(--ink-3)";
+  row.appendChild(t);
+  const name = el("span", "w-24 shrink-0", table);
+  name.style.color = "var(--ink-2)";
+  row.appendChild(name);
+  const body = el("span", "flex-1 min-w-0 break-words");
+  for (const [text, color] of segments) {
+    const seg = el("span", null, text + " ");
+    seg.style.color = color || "var(--ink-3)";
+    body.appendChild(seg);
+  }
+  row.appendChild(body);
+  const host = $("syslog");
+  host.prepend(row);
+  while (host.childElementCount > 150) host.removeChild(host.lastChild);
+}
+
+function sysDecision(d) {
+  const segments = [[`append seq ${pad4(d.seq)}`, "var(--ink-2)"],
+                    [d.outcome, OUTCOME_COLOR[d.outcome]],
+                    [`${d.agent_id} ${d.action}`, null]];
+  if (d.hash) segments.push([`hash ${String(d.hash).slice(0, 10)}…`, null]);
+  sysLog("audit_log", segments);
+
+  for (const p of d.postings || []) {
+    sysLog("ledger", [
+      [`${p.debit} -> ${p.credit}`, "var(--ink-2)"],
+      [money2(p.amount_usd), "var(--ink)"],
+      [p.debit_balance === null || p.debit_balance === undefined
+        ? "" : `· ${p.debit} now ${money2(p.debit_balance)}`, null],
+    ]);
+  }
+  // The absence of a write is the product's point: a denial moves no money.
+  if (d.outcome === "DENY" && Number(d.amount) > 0) {
+    sysLog("ledger", [["no entry booked", "var(--ink-2)"],
+                      ["· a DENY moves no money", null]]);
+  }
+}
+
+function sysTask(t) {
+  const id = `#${t.task_id}`;
+  if (t.status === "pending") {
+    sysLog("agent_tasks", [[`insert ${id} pending`, "var(--ink-2)"],
+                           [`· ${t.stage} -> ${t.agent_id} queue`, null]]);
+  } else if (t.status === "claimed") {
+    sysLog("agent_tasks", [[`${id} claimed by ${t.claimed_by || t.agent_id}`, "var(--ink-2)"]]);
+  } else {
+    const color = t.status === "allowed" ? "var(--ok)"
+      : t.status === "denied" || t.status === "error" ? "var(--deny)"
+      : t.status === "held" ? "var(--hold)" : "var(--ink-2)";
+    const segments = [[`${id} -> ${t.status}`, color]];
+    if (t.decision_seq) segments.push([`· seq ${pad4(t.decision_seq)}`, null]);
+    if (t.model) segments.push([`· ${t.model}`, null]);
+    sysLog("agent_tasks", segments);
+  }
+}
+
+const journeySeen = new Map();     // journey_id -> last status logged
+function sysJourney(j) {
+  const prev = journeySeen.get(j.journey_id);
+  if (prev === j.status) return;   // stage pushes without a status change are noise
+  journeySeen.set(j.journey_id, j.status);
+  const color = j.status === "active" ? "var(--ok)"
+    : j.status === "paused" ? "var(--hold)"
+    : j.status === "declined" || j.status === "stopped" ? "var(--deny)" : "var(--ink-2)";
+  if (prev === undefined) {
+    sysLog("journeys", [[`insert ${j.journey_id}`, "var(--ink-2)"],
+                        [`· ${j.applicant} · ${money(j.requested_line)} requested`, null]]);
+  } else {
+    sysLog("journeys", [[`update ${j.journey_id}`, "var(--ink-2)"],
+                        [`${prev} -> `, null], [j.status, color]]);
+  }
+}
+
 // ------------------------------------------------------------------ drawer
 async function openDrawer(decision) {
   const drawer = $("drawer");
@@ -227,7 +326,191 @@ $("drawerClose").onclick = () => {
   $("drawer").classList.remove("open");
   $("drawer").setAttribute("aria-hidden", "true");
 };
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") $("drawerClose").onclick(); });
+
+// ------------------------------------------------------------ agent dossier
+// Every other panel on this console is a view onto decisions and answers "was
+// this action allowed, and why". This is the only view onto an actor, and it
+// answers the question a bank has to settle separately: should this agent hold
+// this authority, at this cost, given what stalls without it.
+function adSection(title, note) {
+  const wrap = el("div");
+  wrap.appendChild(el("h3", "card-title", title));
+  if (note) {
+    const sub = el("div", "text-xs mt-1", note);
+    sub.style.color = "var(--ink-3)";
+    wrap.appendChild(sub);
+  }
+  return wrap;
+}
+function adRow(label, value, mono = true) {
+  const line = el("div", "flex gap-3 text-sm py-1");
+  const k = el("span", "w-40 shrink-0", label);
+  k.style.color = "var(--ink-3)";
+  line.appendChild(k);
+  line.appendChild(el("span", `flex-1 ${mono ? "mono" : ""}`, value));
+  return line;
+}
+
+async function openAgentDrawer(agentId) {
+  const drawer = $("agentDrawer");
+  const body = $("adBody");
+  $("adTitle").textContent = agentId;
+  $("adSub").textContent = "loading";
+  clear(body);
+  drawer.classList.add("open");
+  drawer.setAttribute("aria-hidden", "false");
+
+  let d;
+  try {
+    d = await api(`/admin/agent/${encodeURIComponent(agentId)}/dossier`);
+  } catch (err) {
+    body.appendChild(el("div", "text-sm", `Could not load the dossier: ${err.message}`));
+    return;
+  }
+
+  $("adTitle").textContent = d.name || d.agent_id;
+  $("adSub").textContent =
+    `${d.agent_id} · policy v${d.policy_version} by ${d.policy_updated_by}`
+    + (d.revoked ? " · REVOKED" : "");
+  clear(body);
+  if (d.description) {
+    const desc = el("p", "text-sm leading-relaxed", d.description);
+    desc.style.color = "var(--ink-2)";
+    body.appendChild(desc);
+  }
+
+  // ---- 1. Authority: the grant diffed against every attempt observed.
+  const auth = adSection("Authority",
+    "Granted actions against what this agent has actually done. An unused grant "
+    + "is a least-privilege finding, not a formatting detail.");
+  const table = el("div", "mt-3");
+  for (const row of d.authority.granted) {
+    const line = el("div", "flex items-baseline gap-3 text-sm py-1.5 border-b");
+    line.style.borderColor = "var(--line)";
+    line.appendChild(el("span", "mono flex-1", row.action));
+    const counts = el("span", "mono text-xs w-32 text-right",
+                      `${row.allowed} of ${row.attempted}`);
+    counts.style.color = "var(--ink-3)";
+    line.appendChild(counts);
+    const verdict = row.unused ? "never used"
+                  : row.always_blocked ? "always blocked" : "in use";
+    const tag = el("span", "text-xs w-28 text-right font-semibold", verdict);
+    // Deliberately colorless. DESIGN.md reserves semantic color for decision
+    // outcomes, and a governance finding is not a decision.
+    tag.style.color = row.unused || row.always_blocked ? "var(--ink)" : "var(--ink-3)";
+    line.appendChild(tag);
+    table.appendChild(line);
+  }
+  auth.appendChild(table);
+  const verdict = el("p", "text-sm mt-3 leading-relaxed", d.authority.verdict);
+  verdict.style.color = "var(--ink-2)";
+  auth.appendChild(verdict);
+  if (d.sod_conflicts.length) {
+    auth.appendChild(adRow("SoD blocked", d.sod_conflicts.join(", ")));
+  }
+  body.appendChild(auth);
+
+  // ---- 2. Behaviour: which control is actually binding.
+  const e = d.economics;
+  const behaviour = adSection("Behaviour",
+    "Measured on this gateway. Latency is Aegis enforcement overhead, not how "
+    + "long the agent took to think.");
+  const counts = el("div", "flex gap-6 mt-3");
+  for (const [label, n] of [["ALLOW", e.allow], ["DENY", e.deny], ["HOLD", e.hold]]) {
+    const cell = el("div");
+    cell.appendChild(el("div", "mono text-2xl font-semibold", n));
+    const cap = el("div", "text-xs mt-0.5", label);
+    cap.style.color = "var(--ink-3)";
+    cell.appendChild(cap);
+    counts.appendChild(cell);
+  }
+  behaviour.appendChild(counts);
+  behaviour.appendChild(adRow("enforcement p50 / p95",
+    `${e.latency_ms.p50} ms / ${e.latency_ms.p95} ms  (n=${e.latency_ms.n})`));
+  if (e.binding_controls.length) {
+    behaviour.appendChild(adRow("binding controls",
+      e.binding_controls.map((c) => `${c.control} x${c.count}`).join(" · ")));
+  }
+  behaviour.appendChild(adRow("daily spend",
+    `${money(d.daily_spent)} of ${d.caps.daily ? money(d.caps.daily) : "no cap"}`));
+  body.appendChild(behaviour);
+
+  // ---- 3. Economics: modeled unit values, measured counts.
+  const econ = adSection("Economics", e.basis);
+  const grid = el("div", "grid grid-cols-3 gap-4 mt-3");
+  const stat = (label, value) => {
+    const cell = el("div");
+    cell.appendChild(el("div", "mono text-xl font-semibold", value));
+    const cap = el("div", "text-xs mt-0.5", label);
+    cap.style.color = "var(--ink-3)";
+    cell.appendChild(cap);
+    return cell;
+  };
+  grid.appendChild(stat("value delivered", money(e.value_usd)));
+  grid.appendChild(stat("cost incurred", "$" + e.cost_usd.toFixed(2)));
+  grid.appendChild(stat("value blocked", money(e.blocked_usd)));
+  econ.appendChild(grid);
+  econ.appendChild(adRow("cost per success",
+    e.cost_per_success_usd === null
+      ? "no successful action yet"
+      : "$" + e.cost_per_success_usd.toFixed(2)));
+  econ.appendChild(adRow("share of fleet",
+    `${(e.cost_share * 100).toFixed(1)}% of cost, ${(e.value_share * 100).toFixed(1)}% of value`));
+  const modeled = el("p", "text-xs mt-3 leading-relaxed",
+    "Modeled figures. Unit values are stated assumptions; the counts they "
+    + "multiply are real decisions from the audit chain. Not a claim about "
+    + "anyone's book.");
+  modeled.style.color = "var(--ink-3)";
+  econ.appendChild(modeled);
+  body.appendChild(econ);
+
+  // ---- 4. Blast radius: what revoking this agent strands.
+  const br = d.blast_radius;
+  const blast = adSection("Blast radius",
+    "Computed from the journey's enforced prerequisite edges, not from a diagram.");
+  const summary = el("p", "text-sm mt-3 leading-relaxed", br.summary);
+  blast.appendChild(summary);
+  if (br.owns.length) {
+    blast.appendChild(adRow("owns", br.owns.map((s) => s.label).join(", "), false));
+  }
+  if (br.stalls.length) {
+    blast.appendChild(adRow("stalls downstream",
+      br.stalls.map((s) => `${s.label} (${s.agent})`).join(", "), false));
+  }
+  for (const a of br.applicants) {
+    blast.appendChild(adRow(a.applicant, `stops at ${a.blocked_on[0]}`, false));
+  }
+  body.appendChild(blast);
+
+  // ---- Recent decisions, as a way back into the trace drawer.
+  if (d.recent_decisions.length) {
+    const recent = adSection("Recent decisions", "click a row for its control trace");
+    const list = el("div", "mt-3");
+    for (const r of d.recent_decisions) {
+      const row = el("button",
+        "w-full flex items-center gap-3 text-left text-sm py-1.5 border-b hover:opacity-70");
+      row.style.borderColor = "var(--line)";
+      row.appendChild(badge(r.outcome));
+      row.appendChild(el("span", "mono flex-1 truncate", r.action));
+      const t = el("span", "mono text-xs", clock(r.timestamp));
+      t.style.color = "var(--ink-3)";
+      row.appendChild(t);
+      row.onclick = () => openDrawer(r);
+      list.appendChild(row);
+    }
+    recent.appendChild(list);
+    body.appendChild(recent);
+  }
+}
+$("adClose").onclick = () => {
+  $("agentDrawer").classList.remove("open");
+  $("agentDrawer").setAttribute("aria-hidden", "true");
+};
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  $("drawerClose").onclick();
+  $("adClose").onclick();
+});
 
 // ------------------------------------------------------------------ websocket
 function connectWS() {
@@ -237,13 +520,20 @@ function connectWS() {
   ws.onclose = () => { setLive(false); if (session) setTimeout(connectWS, 1200); };
   ws.onmessage = (e) => {
     const msg = JSON.parse(e.data);
-    if (msg.type === "decision") pushFeed(msg.data);
+    if (msg.type === "decision") { pushFeed(msg.data); sysDecision(msg.data); }
+    if (msg.type === "task") sysTask(msg.data);
+    if (msg.type === "journey") sysJourney(msg.data);
+    if (msg.type === "reset") {
+      clear($("syslog"));
+      $("syslogEmpty").classList.remove("hidden");
+      journeySeen.clear();
+    }
     if (msg.type === "demo") $("demoNote").textContent = msg.data.note;
     if (msg.type === "demo_complete") {
       $("demoNote").textContent = msg.data.note || `${msg.data.scenario} complete`;
       refresh();
     }
-    if (["control", "policy_updated", "config_updated", "incidents", "reset"].includes(msg.type)) refresh();
+    if (["control", "policy_updated", "config_updated", "incidents", "intervention", "reset"].includes(msg.type)) refresh();
   };
 }
 function setLive(on) {
@@ -266,12 +556,22 @@ async function refresh() {
   }
   lastState = s;
 
-  $("kAllow").textContent = s.counts.ALLOW ?? 0;
-  $("kDeny").textContent = s.counts.DENY ?? 0;
-  $("kHold").textContent = s.counts.HOLD ?? 0;
+  // The scripted-rehearsal bar exists only when the server runs in demo mode.
+  $("demoBar").classList.toggle("hidden", !(s.config && s.config.demo_mode));
+
+  // The footer states the store this instance is actually on, not a claim.
+  if (s.runtime && s.runtime.db) {
+    $("footDb").textContent = s.runtime.db === "postgres"
+      ? "hash-chained audit on Postgres (Supabase)"
+      : "hash-chained audit on SQLite (dev), Postgres in prod";
+  }
+
+  setVal($("kAllow"), s.counts.ALLOW ?? 0);
+  setVal($("kDeny"), s.counts.DENY ?? 0);
+  setVal($("kHold"), s.counts.HOLD ?? 0);
 
   const fleet = s.spend.fleet_daily, cap = s.spend.fleet_cap;
-  $("kFleet").textContent = money(fleet);
+  setVal($("kFleet"), money(fleet));
   $("fleetBar").style.width = Math.min(100, (fleet / cap) * 100) + "%";
   $("fleetCapTxt").textContent = `of ${money(cap)} fleet cap (${((fleet / cap) * 100).toFixed(1)}%)`;
 
@@ -285,6 +585,7 @@ async function refresh() {
   }
 
   renderAgents(s.agents);
+  renderEconomics(s.economics, s.economic_flags);
   renderPending(s.pending, s.server_time);
   renderIncidents(s.incidents);
   renderAccounts(s.accounts);
@@ -306,7 +607,21 @@ function renderAgents(agents) {
     const cap = a.caps.daily || 0;
     const pct = cap ? Math.min(100, (a.daily_spent / cap) * 100) : 0;
     const barColor = pct > 90 ? "bg-red-500" : pct > 70 ? "bg-amber-500" : "bg-[#8b93a1]";
-    const card = el("div", "border border-[#232935] bg-[#171c25] rounded-xl p-4 " + (a.revoked ? "opacity-60" : ""));
+    const card = el("div", "agent-card border border-[#232935] bg-[#171c25] rounded-xl p-4 "
+                    + (a.revoked ? "opacity-60" : ""));
+    // The card is the way into the dossier. It is a button in every respect
+    // except the tag, so it gets the role and the keyboard handling too.
+    card.tabIndex = 0;
+    card.setAttribute("role", "button");
+    card.setAttribute("aria-label", `Open the dossier for ${a.name}`);
+    card.onclick = (e) => {
+      // The revoke control lives inside the card and is not a way in.
+      if (e.target.closest("button")) return;
+      openAgentDrawer(a.agent_id);
+    };
+    card.onkeydown = (e) => {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openAgentDrawer(a.agent_id); }
+    };
 
     const head = el("div", "flex items-center justify-between");
     const title = el("div", "font-semibold text-[15px]", a.name);
@@ -319,11 +634,20 @@ function renderAgents(agents) {
       `btn text-xs font-semibold px-2.5 py-1 rounded-md text-white ${a.revoked ? "bg-emerald-700 hover:bg-emerald-600" : "bg-red-800 hover:bg-red-700"}`,
       a.revoked ? "Restore" : "Revoke");
     button.disabled = !can("control.revoke");
-    button.onclick = () => {
+    button.onclick = async () => {
       if (a.revoked) return act(`/admin/agent/${encodeURIComponent(a.agent_id)}/restore`, { reason: "" });
+      // Name the consequence before the operator commits to it. Revocation is
+      // the second most destructive control in the product and used to be a red
+      // button with no statement of what it strands.
+      let radius = "";
+      try {
+        const d = await api(`/admin/agent/${encodeURIComponent(a.agent_id)}/dossier`);
+        radius = " " + d.blast_radius.summary;
+      } catch { /* the confirmation still stands without it */ }
       confirmThen({
         title: `Revoke ${a.name}?`,
-        body: "Every action by this agent is denied on the next request, including any payment already held for approval.",
+        body: "Every action by this agent is denied on the next request, including any payment already held for approval."
+              + radius,
         onConfirm: (reason) => act(`/admin/agent/${encodeURIComponent(a.agent_id)}/revoke`, { reason }),
       });
     };
@@ -359,6 +683,56 @@ function renderAgents(agents) {
       card.appendChild(el("div", "text-xs text-zinc-600 mt-1.5 mono", line));
     }
     host.appendChild(card);
+  }
+}
+
+function renderEconomics(totals, flags) {
+  const host = $("econTotals");
+  clear(host);
+  if (!totals) return;
+  const cells = [
+    ["value delivered", money(totals.value_usd)],
+    ["cost incurred", "$" + Number(totals.cost_usd || 0).toFixed(2)],
+    // The only number in the product that argues against tightening a control.
+    // Governance that can only tighten is a tax nobody can measure.
+    ["value blocked", money(totals.blocked_usd)],
+    ["net", money(totals.net_usd)],
+  ];
+  for (const [label, value] of cells) {
+    const cell = el("div");
+    cell.appendChild(el("div", "mono text-2xl font-semibold", value));
+    const cap = el("div", "text-xs mt-0.5", label);
+    cap.style.color = "var(--ink-3)";
+    cell.appendChild(cap);
+    host.appendChild(cell);
+  }
+
+  const flagHost = $("econFlags");
+  clear(flagHost);
+  if (!flags || !flags.length) {
+    const quiet = el("div", "text-sm",
+      "No agent is over-blocked or under-earning right now. Modeled unit values "
+      + "against real decision counts; open an agent for the assumption behind its number.");
+    quiet.style.color = "var(--ink-3)";
+    flagHost.appendChild(quiet);
+    return;
+  }
+  for (const f of flags) {
+    // A governance alert is not a security incident and must not borrow the
+    // incident palette. It gets a rule and weight, not color.
+    const row = el("button", "w-full text-left pl-4 py-2 border-l-2 hover:opacity-80");
+    row.style.borderColor = "var(--ink-2)";
+    const head = el("div", "flex items-baseline gap-2");
+    head.appendChild(el("span", "text-sm font-semibold", f.headline));
+    const who = el("span", "text-xs mono", f.agent_name);
+    who.style.color = "var(--ink-3)";
+    head.appendChild(who);
+    row.appendChild(head);
+    const detail = el("div", "text-xs mt-1 leading-relaxed", f.detail + " " + f.remedy);
+    detail.style.color = "var(--ink-2)";
+    row.appendChild(detail);
+    row.onclick = () => openAgentDrawer(f.agent_id);
+    flagHost.appendChild(row);
   }
 }
 
@@ -430,6 +804,7 @@ function renderIncidents(incidents) {
   }
 }
 
+const prevBalances = new Map();  // account id -> last rendered balance
 function renderAccounts(accounts) {
   const host = $("accounts");
   clear(host);
@@ -439,7 +814,12 @@ function renderAccounts(accounts) {
     const row = el("div", "flex items-center justify-between");
     const name = el("span", a.kind === "internal" ? "text-zinc-300" : "text-zinc-500", a.name);
     row.appendChild(name);
-    row.appendChild(el("span", "mono text-[13px]", money(a.balance)));
+    const amount = el("span", "mono text-[13px] px-1", money(a.balance));
+    // The rows are rebuilt every poll, so "changed" is tracked across renders.
+    const before = prevBalances.get(a.id);
+    if (before !== undefined && before !== a.balance) amount.classList.add("tick");
+    prevBalances.set(a.id, a.balance);
+    row.appendChild(amount);
     host.appendChild(row);
   }
   if (!accounts.length) {
@@ -617,6 +997,25 @@ $("cfgSave").onclick = async () => {
     setError("");
   } catch (err) { setError(err.message); }
   refresh();
+};
+
+// ------------------------------------------------------------ live traffic
+// Start a real application from the console, so an operator can drive genuine
+// fleet traffic without a second device. This is the same unauthenticated
+// customer endpoint the /journey screen uses: no scripted scenario.
+const APPLICANTS = ["Maya Chandra", "Devin Alvarez", "Priya Kapoor",
+                    "Sam Whitfield", "Noor Haddad", "Leo Fontaine"];
+$("startAppBtn").onclick = async () => {
+  const applicant = APPLICANTS[Math.floor(Math.random() * APPLICANTS.length)];
+  $("demoNote").textContent = `starting application for ${applicant}`;
+  try {
+    const r = await fetch("/v1/journey/start", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ applicant, product: "Platinum Card", requested_line: 18000 }),
+    });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    setError("");
+  } catch (err) { setError(`Could not start an application: ${err.message}`); }
 };
 
 // ------------------------------------------------------------------ demo

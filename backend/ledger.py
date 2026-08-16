@@ -17,18 +17,26 @@ attaches, and the mock adapter is the honest stand-in.
 from __future__ import annotations
 
 import re
+import sys
+import threading
 import time
 from typing import Optional
 
 from models import Account, LedgerEntry
 
-# Which account each agent spends from.
+# Which account each agent spends from. The decisioning agent is the interesting
+# one: an approved application is not a payment, it is new credit exposure, so it
+# books against `card-exposure` rather than an operating balance.
 AGENT_SOURCE_ACCOUNT: dict[str, str] = {
+    "decisioning-agent": "card-exposure",
+    "servicing-agent": "goodwill-reserve",
+    "dispute-agent": "dispute-reserve",
     "billpay-agent": "operating",
     "payroll-agent": "payroll",
-    "procurement-agent": "operating",
-    "treasury-agent": "operating",
-    "fx-agent": "fx-desk",
+    # Application intake and fulfilment move no money; their actions post nothing
+    # because `post_payment` ignores zero-value amounts.
+    "application-agent": "operating",
+    "fulfillment-agent": "operating",
     "heartbeat-agent": "operating",
 }
 DEFAULT_SOURCE = "operating"
@@ -40,16 +48,29 @@ def external_account_id(counterparty: str) -> str:
 
 
 class RailAdapter:
-    """Where a real payment rail attaches. The mock settles instantly and always
-    succeeds; a sandbox provider implementation would be async, fallible and
-    idempotent on `reference`."""
+    """Where a real payment rail attaches. The mock settles instantly, but its
+    result is now load-bearing: `post_payment` calls `settle` BEFORE it books
+    the movement and refuses to book anything the rail did not accept. Settlement
+    is idempotent on `reference` (the audit sequence), so a retried post returns
+    the first settlement rather than paying twice. A real sandbox or core-banking
+    connector implements the same interface, async and genuinely fallible."""
 
     name = "mock-core-bank"
 
+    def __init__(self) -> None:
+        self._settled: dict[str, dict] = {}
+        self._lock = threading.RLock()
+
     def settle(self, *, reference: str, debit: str, credit: str,
                amount_usd: float) -> dict:
-        return {"ok": True, "rail": self.name, "reference": reference,
-                "settled_at": time.time()}
+        with self._lock:
+            existing = self._settled.get(reference)
+            if existing is not None:
+                return existing                # idempotent: never settle twice
+            result = {"ok": True, "rail": self.name, "reference": reference,
+                      "settled_at": time.time()}
+            self._settled[reference] = result
+            return result
 
 
 class Ledger:
@@ -87,13 +108,20 @@ class Ledger:
             credit = external_account_id(counterparty or "unspecified")
             self.ensure_account(credit, counterparty or "unspecified", kind="external")
 
+        # Settle first, book second. If the rail declines, no balance moves: the
+        # decision was already ALLOWed and recorded, but the money is not shown as
+        # settled when it is not, which is the whole point of a ledger.
+        settlement = self.rail.settle(reference=f"aegis-{audit_seq}", debit=debit,
+                                      credit=credit, amount_usd=amount_usd)
+        if not settlement.get("ok"):
+            print(f"[aegis][RAIL-DECLINED] seq={audit_seq} agent={agent_id} "
+                  f"amount_usd={amount_usd} rail={self.rail.name}: no ledger entry booked",
+                  file=sys.stderr, flush=True)
+            return None
         entry = LedgerEntry(at=now, audit_seq=audit_seq, debit_account=debit,
                             credit_account=credit, amount_usd=amount_usd,
                             memo=memo or f"{agent_id} -> {counterparty or '-'}")
-        entry = self.store.post_ledger_entry(entry)
-        self.rail.settle(reference=f"aegis-{audit_seq}", debit=debit, credit=credit,
-                         amount_usd=amount_usd)
-        return entry
+        return self.store.post_ledger_entry(entry)
 
     def reverse(self, entry_id: int, audit_seq: int, now: Optional[float] = None
                 ) -> Optional[LedgerEntry]:

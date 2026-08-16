@@ -4,7 +4,8 @@
 
 ```
      AGENT FLEET (bearer token each)              OPERATOR CONSOLE (session + role)
-  billpay · treasury · payroll · FX · proc     policy · caps · feed · STOP · audit · export
+  application · decisioning · fulfilment       policy · caps · feed · STOP · audit · export
+  servicing · billpay · dispute · payroll             plus the CUSTOMER SCREEN at /journey
         │  every action = 1 governed request              │  WebSocket (live) + REST (admin)
         ▼                                                  ▼
  ┌──────────────────────  AEGIS GATEWAY  (FastAPI, one process)  ──────────────────────────────┐
@@ -17,16 +18,19 @@
  │    3. known agent?        → DENY(default-deny)                                               │
  │    4. FX normalize        → DENY(no rate)     ← every cap is compared in USD                 │
  │    5. policy allows?      → DENY(policy)      ← granular per-agent permissions               │
- │    6. caps + velocity ok? → DENY(cap/velocity)← per-txn, daily, per-MCC, fleet, attempts      │
- │    7. risk >= threshold?  → HOLD(pending approval)  ← human-in-the-loop, with a TTL          │
- │    8. else                → ALLOW + reserve + double-entry ledger posting                    │
+ │    6. downstreams ready?  → DENY(not ready)   ← the world, not the actor: card.activate       │
+ │    7. caps + velocity ok? → DENY(cap/velocity)← per-txn, daily, per-MCC, fleet, attempts      │
+ │    8. risk >= threshold?  → HOLD(pending approval)  ← human-in-the-loop, with a TTL          │
+ │    9. else                → ALLOW + reserve + double-entry ledger posting                    │
  │                                                                                              │
- │  POST /admin/pending/{seq}/approve → THE SAME _run_gates(), steps 1-6, at release time       │
+ │  POST /admin/pending/{seq}/approve → THE SAME _run_gates(), steps 1-7, at release time       │
  │  EVERY outcome → hash-chained audit log (agent AND operator events) → WebSocket broadcast    │
  └───┬───────────┬────────────┬───────────┬──────────┬──────────┬──────────┬──────────┬────────┘
   auth.py  policy_engine  spend.py   control.py   risk.py    fx.py    audit.py   ledger.py
  (identity)    (PDP)   (caps/veloc) (kill/revoke) (scoring)  (USD)  (chain)   (balances)
                                      incidents.py (auto-quarantine)  simulate.py (what-if)
+                    downstream.py (readiness)   journey.py (stage graph, HOLD pause/resume)
+                    economics.py (value/cost/blocked-value observer, least privilege)
                               │  durable ▼
       store.py — SQLite (WAL): identity, sessions, policy versions, control state, spend,
       holds, counterparties, incidents, accounts, ledger, FX rates, checkpoints, audit chain
@@ -63,6 +67,7 @@
 | `audit.py` | Append-only hash-chained log over agent and operator events; `verify_chain()` pinpoints tampering; checkpoints; export feeds. |
 | `ledger.py` | Accounts and double-entry postings, plus the `RailAdapter` seam where a real payment rail attaches. |
 | `incidents.py` | Deny-burst detection, incident lifecycle, auto-quarantine. |
+| `economics.py` | An observer on the decision path, not a query over the audit table: per-agent value, cost, blocked value and binding-control histogram, rebuilt from the chain at startup. Also the least-privilege review (the grant diffed against every attempt observed). It sits off the hot path's critical section deliberately, because a per-agent aggregate recomputed on a once-a-second poll would be a self-inflicted latency problem in the one product whose headline number is enforcement latency. |
 | `simulate.py` | Replays recorded traffic against a candidate policy and reports the decision delta before activation. |
 | `demo.py` | In-console scenario runners, so the stage needs no terminal. |
 | `store.py` | SQLite (WAL) persistence, 20 tables with a schema version — the Postgres swap point. |
@@ -103,8 +108,11 @@ both lists, or a policy holding both sides of a separation-of-duties pair.
 
 **Separation of duties, at two levels.**
 
-*Between agents:* a global conflict matrix (`payee.create` ⊥ `payment.approve`,
-`payment.initiate` ⊥ `payment.approve`). An agent holding one side and attempting
+*Between agents:* a global conflict matrix (`fraud.screen` ⊥ `credit.decision`,
+`dispute.file` ⊥ `dispute.approve`, `payee.create` ⊥ `payment.approve`,
+`payment.initiate` ⊥ `payment.approve`). The first pair is the one that matters
+here: the agent that screens an applicant cannot be the agent that grants them
+credit, so one compromised agent cannot approve its own fraudulent application. An agent holding one side and attempting
 the other is denied, and a policy granting both is rejected when it is saved.
 
 *Between humans:* the level that actually fires in production. The operator who

@@ -14,7 +14,8 @@ import math
 from enum import Enum
 from typing import Any, Optional
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import (BaseModel, ConfigDict, Field, field_validator,
+                      model_validator)
 
 # Hard ceiling on any single action. Nothing legitimate in this fleet is
 # larger, and it stops a float overflow from being an interesting attack.
@@ -53,6 +54,7 @@ class EventType(str, Enum):
     AUTH = "auth"                      # login, logout, failed authentication
     INCIDENT = "incident"              # incident opened, quarantine applied
     DEMO = "demo"                      # demo reset / scenario run
+    INTERVENTION = "intervention"      # a pipeline yielded control to a human
 
 
 # --------------------------------------------------------------------------
@@ -138,6 +140,24 @@ class Conditions(BaseModel):
     counterparty_denylist: Optional[list[str]] = None
     time_window: Optional[str] = None       # "HH:MM-HH:MM" (local)
     velocity: Optional[Velocity] = None
+    # Downstream systems that must report ready before this action is permitted.
+    # Unlike every other condition here, this one asks about the world rather
+    # than the actor: see downstream.py.
+    requires_ready: Optional[list[str]] = None
+
+    @field_validator("requires_ready")
+    @classmethod
+    def _systems_known(cls, v: Optional[list[str]]) -> Optional[list[str]]:
+        """A typo here would be a control that can never pass, so a card would
+        never activate and the reason would be a string nobody recognizes.
+        Reject it on write, the same way a malformed time window is rejected."""
+        if v is None:
+            return v
+        from downstream import unknown_systems   # local import: avoids a cycle
+        unknown = unknown_systems(v)
+        if unknown:
+            raise ValueError(f"unknown downstream system(s): {sorted(unknown)}")
+        return v
 
     @field_validator("time_window")
     @classmethod
@@ -229,6 +249,13 @@ class AuditRecord(BaseModel):
     policy_version: int = 0
     risk_score: int = 0
     request_id: Optional[str] = None
+    # Agent-reported reasoning telemetry. Metadata, not decision content, so it is
+    # NOT covered by the hash: the chain proves what was decided, and these say
+    # what the agent spent to ask. Economics prices real cost from them.
+    model: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    token_cost_usd: float = 0.0
     prev_hash: str
     hash: str
 
@@ -258,6 +285,225 @@ class Hold(BaseModel):
     resolved_at: Optional[float] = None
     resolved_by: Optional[str] = None
     resolution_reason: str = ""
+    # Why the pipeline yielded, and the operator ticket carrying the context.
+    # Optional so holds written before the intervention layer still load.
+    trigger: Optional[str] = None
+    ticket_id: Optional[str] = None
+    # The audit sequence of the *release*. The held record says HOLD forever;
+    # the ALLOW that let the action happen is a later, separate record. Anything
+    # downstream that asks "was this permitted" has to be pointed at that one.
+    released_seq: Optional[int] = None
+
+
+# --------------------------------------------------------------------------
+# Operator intervention (human-in-the-loop handoff)
+# --------------------------------------------------------------------------
+# A HOLD says an action is waiting. A ticket says *why the pipeline stopped*,
+# what state it stopped in, and what a human may do about it. The two are bound
+# one-to-one when a held action opens a ticket; a ticket can also exist without
+# a hold, because a pipeline can stop for reasons that never reached the
+# gateway at all (an unhandled exception, a retry loop that will not converge).
+class InterventionTrigger(str, Enum):
+    """Why Aegis handed control back to a person. Ordered by severity in
+    `TRIGGER_PRECEDENCE` below, which decides which one heads a ticket when an
+    action matches several."""
+
+    SAFETY_FLAG = "safety_flag"                  # risk supervisor or agent hazard
+    IRREVERSIBLE_ACTION = "irreversible_action"  # needs explicit human sign-off
+    LOW_CONFIDENCE = "low_confidence"            # agent's own confidence below floor
+    FALLBACK_ERROR = "fallback_error"            # unhandled exception in the pipeline
+    LOOP_THRESHOLD = "loop_threshold"            # too many attempts at one stage
+
+
+# Most severe first. A $250k payment the agent is also unsure about is a safety
+# ticket that mentions the confidence, not a confidence ticket.
+TRIGGER_PRECEDENCE: tuple[InterventionTrigger, ...] = (
+    InterventionTrigger.FALLBACK_ERROR,
+    InterventionTrigger.SAFETY_FLAG,
+    InterventionTrigger.IRREVERSIBLE_ACTION,
+    InterventionTrigger.LOOP_THRESHOLD,
+    InterventionTrigger.LOW_CONFIDENCE,
+)
+
+
+class InterventionVerdict(str, Enum):
+    """What the operator decided. These are the only four ways a held pipeline
+    moves again, plus the fifth that stops the world."""
+
+    APPROVE = "APPROVE"                      # accept the proposed step, resume
+    OVERRIDE = "OVERRIDE"                    # resume with different parameters
+    CORRECT_AND_RETRY = "CORRECT_AND_RETRY"  # hand the agent a hint, re-run the step
+    ABORT = "ABORT"                          # stop this pipeline, safely
+    EMERGENCY_STOP = "EMERGENCY_STOP"        # stop this pipeline AND the fleet
+
+
+class TicketStatus(str, Enum):
+    OPEN = "open"
+    RESOLVED = "resolved"
+    EXPIRED = "expired"       # nobody answered inside the TTL; failed closed
+
+
+class RecommendedAction(BaseModel):
+    """One of the 2-3 choices Aegis puts in front of the operator, already
+    filled in. The point is that triage is a click on a prepared option rather
+    than free-text authoring under time pressure."""
+
+    verdict: InterventionVerdict
+    label: str
+    detail: str = ""
+    params: dict[str, Any] = Field(default_factory=dict)
+    recommended: bool = False
+
+
+class OverrideParams(BaseModel):
+    """The only fields an operator may change when resuming a held action.
+
+    `extra="forbid"` is the control, not tidiness: without it an override body
+    could carry `agent_id` or `action` and an approver would be able to make one
+    agent act as another, or turn a bureau pull into a payment. Identity and
+    capability are the policy's to decide; the operator votes on parameters."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    amount: Optional[float] = None
+    currency: Optional[str] = None
+    counterparty: Optional[str] = None
+    mcc: Optional[str] = None
+
+    @field_validator("amount")
+    @classmethod
+    def _amount_sane(cls, v: Optional[float]) -> Optional[float]:
+        if v is None:
+            return v
+        if math.isnan(v) or math.isinf(v):
+            raise ValueError("amount must be a finite number")
+        if v < 0:
+            raise ValueError("amount must be non-negative")
+        if v > MAX_AMOUNT:
+            raise ValueError(f"amount exceeds the absolute ceiling of {MAX_AMOUNT:,.0f}")
+        return v
+
+    @field_validator("currency")
+    @classmethod
+    def _currency_shape(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return v
+        v = v.strip().upper()
+        if not v.isalpha() or len(v) != 3:
+            raise ValueError("currency must be a 3-letter ISO code")
+        return v
+
+    def deltas(self) -> dict[str, Any]:
+        return {k: v for k, v in self.model_dump().items() if v is not None}
+
+
+class OperatorResolution(BaseModel):
+    """The required input schema for an operator decision. Published on every
+    ticket as JSON Schema so a console, a CLI or a pager integration all submit
+    the same shape and are validated the same way."""
+
+    verdict: InterventionVerdict
+    notes: str = Field(default="", max_length=1000)
+    # OVERRIDE only: the alternate parameters, bounded by OverrideParams.
+    params: OverrideParams = Field(default_factory=OverrideParams)
+    # CORRECT_AND_RETRY only: what the agent should take into account.
+    hint: str = Field(default="", max_length=1000)
+
+    @model_validator(mode="after")
+    def _verdict_carries_its_input(self) -> "OperatorResolution":
+        if self.verdict == InterventionVerdict.OVERRIDE and not self.params.deltas():
+            raise ValueError("OVERRIDE requires at least one changed parameter")
+        if self.verdict == InterventionVerdict.CORRECT_AND_RETRY and not self.hint.strip():
+            raise ValueError("CORRECT_AND_RETRY requires a hint for the agent")
+        return self
+
+
+class ContextSnapshot(BaseModel):
+    """The frozen pipeline state at the moment of handoff.
+
+    An operator triaging a stopped pipeline should never have to go and find
+    context: what the agent was doing, what it was working from, what it had
+    already decided, and what the enforcement pipeline saw. This is that, in
+    one payload.
+
+    `references` are deep links rather than image frames. Aegis governs money
+    movement, not a camera, so the visual artifacts a supervisor needs are the
+    decision trace, the audit record and the customer's own journey screen."""
+
+    pipeline_id: str = ""              # the journey this belongs to
+    stage_key: str = ""
+    stage_label: str = ""
+    attempt: int = 1
+    # Active sub-agent state.
+    agent_id: str = ""
+    agent_role: str = ""
+    action: str = ""
+    amount: float = 0.0
+    currency: str = "USD"
+    amount_usd: float = 0.0
+    counterparty: Optional[str] = None
+    mcc: Optional[str] = None
+    # Last telemetry and inputs.
+    confidence: Optional[float] = None
+    hazard_note: str = ""
+    risk_score: int = 0
+    risk_factors: list[dict] = Field(default_factory=list)
+    checks: list[CheckResult] = Field(default_factory=list)
+    model: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    # Recent reasoning traces, newest last, and everything the pipeline already did.
+    reasoning_trace: list[dict] = Field(default_factory=list)
+    stage_history: list[dict] = Field(default_factory=list)
+    decision_seq: Optional[int] = None
+    audit_hash: str = ""
+    references: list[dict] = Field(default_factory=list)
+
+
+class InterventionTicket(BaseModel):
+    """The operator handoff payload, and the record of how it was answered."""
+
+    ticket_id: str
+    timestamp: float                       # opened_at
+    pipeline_id: str = ""
+    trigger: InterventionTrigger
+    trigger_reason: str = ""
+    all_triggers: list[InterventionTrigger] = Field(default_factory=list)
+    severity: str = "high"                 # high | critical
+    agent_id: str = ""
+    hold_seq: Optional[int] = None         # the held action, when there is one
+    snapshot: ContextSnapshot = Field(default_factory=ContextSnapshot)
+    recommendations: list[RecommendedAction] = Field(default_factory=list)
+    input_schema: dict[str, Any] = Field(default_factory=dict)
+    expires_at: Optional[float] = None
+
+    status: TicketStatus = TicketStatus.OPEN
+    # -- resolution and telemetry -----------------------------------------
+    resolved_at: Optional[float] = None
+    operator_id: str = ""
+    verdict: Optional[InterventionVerdict] = None
+    notes: str = ""
+    hint: str = ""
+    applied_deltas: dict[str, Any] = Field(default_factory=dict)
+    held_seconds: float = 0.0              # how long a human took
+    effect_outcome: Optional[Outcome] = None   # what the gateway did on release
+    effect_reason: str = ""
+    effect_seq: Optional[int] = None
+    pipeline_outcome: str = ""             # where the pipeline ended up, after
+
+    def digest(self) -> dict:
+        """The queue view: enough to triage without shipping the whole payload."""
+        return {"ticket_id": self.ticket_id, "timestamp": self.timestamp,
+                "pipeline_id": self.pipeline_id, "trigger": self.trigger.value,
+                "trigger_reason": self.trigger_reason, "severity": self.severity,
+                "agent_id": self.agent_id, "action": self.snapshot.action,
+                "stage": self.snapshot.stage_key, "hold_seq": self.hold_seq,
+                "amount_usd": self.snapshot.amount_usd,
+                "confidence": self.snapshot.confidence,
+                "status": self.status.value, "expires_at": self.expires_at,
+                "verdict": self.verdict.value if self.verdict else None,
+                "operator_id": self.operator_id,
+                "held_seconds": round(self.held_seconds, 3)}
 
 
 # --------------------------------------------------------------------------
@@ -360,6 +606,21 @@ class GovernanceConfig(BaseModel):
     novelty_min_payments: int = Field(default=3, ge=1)
     novelty_min_total_usd: float = Field(default=5_000.0, ge=0)
     novelty_min_age_seconds: int = Field(default=86_400, ge=0)
+    # Operator intervention. The handoff layer is on by default, but the two
+    # triggers that could stop a pipeline that used to run are deliberately
+    # inert until something opts in:
+    #   * low confidence fires only when an agent actually reports a confidence,
+    #     which a deterministic worker never does;
+    #   * sign-off fires only for actions an operator has explicitly listed.
+    # Shipping either one "on for everything" would hold every statement
+    # payment in the fleet on the first deploy, which is a policy change
+    # disguised as a feature.
+    intervention_enabled: bool = True
+    confidence_floor: float = Field(default=0.75, ge=0.0, le=1.0)
+    signoff_actions: list[str] = Field(default_factory=list)
+    # How many times one pipeline stage may be retried before the loop itself
+    # becomes the reason to fetch a human.
+    max_stage_attempts: int = Field(default=3, gt=0)
     # Incident engine: N denials inside the window auto-quarantines the agent.
     deny_burst_threshold: int = Field(default=10, gt=0)
     deny_burst_window_seconds: int = Field(default=60, gt=0)

@@ -5,6 +5,22 @@ Deferred work with enough context to pick up cold. Created 2026-08-11 by
 
 ---
 
+## P0 — the finals build
+
+### Aegis v2: the card journey control plane
+
+Full plan: [`docs/designs/aegis-journey-control-plane.md`](designs/aegis-journey-control-plane.md)
+(status PROPOSED, written 2026-08-12).
+
+Answers the Amex mentor's five directions: six card-journey agents, a downstream
+readiness gate, a journey orchestrator, a customer-facing screen driving real
+enforcement alongside the console, and a fleet economics panel that prices what
+each block costs. Seven packs, about 10 h with CC, cut order documented.
+
+Everything below this line is deferred behind that build.
+
+---
+
 ## P1 — after the finals build lands
 
 ### Live LLM agent with a real prompt injection

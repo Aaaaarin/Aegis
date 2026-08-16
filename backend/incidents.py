@@ -119,3 +119,15 @@ class IncidentEngine:
     def open_incidents(self) -> list[Incident]:
         return [i for i in self.store.incidents(limit=200)
                 if i.status != IncidentStatus.CLOSED]
+
+    def reset(self) -> None:
+        """Drop the rolling denial windows. Without this, a demo reset cleared
+        the incident table and the revocations but left the previous rehearsal's
+        denials inside the 60-second window, so the next run quarantined the
+        agent on its second attempt and every later attack reported 'revoked'
+        instead of the control that would actually have stopped it. The
+        defence-in-depth beat is the point of that scenario, and it silently
+        stopped working on any second run inside a minute."""
+        with self._lock:
+            self._denies.clear()
+            self._auth_failures.clear()

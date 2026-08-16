@@ -32,16 +32,24 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 
 import auth as auth_mod
+import config
 import demo as demo_mod
+import intervention as intervention_mod
+import pricing
+import tasks as task_mod
 from audit import AuditLog
 from auth import (Authenticator, Principal, permissions_for)
 from control import ControlPlane
-from fx import FXTable
+from downstream import DownstreamRegistry
+from economics import EconomicsEngine
+from fx import FXTable, RateSource
 from gateway import Gateway
+from journey import (DEFAULT_DISPUTE, DEFAULT_LINE, JourneyEngine, blast_radius)
 from incidents import IncidentEngine
 from ledger import Ledger
 from models import (ActionRequest, ActorType, EventType, GovernanceConfig,
-                    OfflineGrant, Outcome, Policy, Role)
+                    InterventionVerdict, OfflineGrant, OperatorResolution,
+                    Outcome, Policy, Role)
 from policy_engine import validate_policy
 from seed import (seed_accounts, seed_agent_tokens, seed_config, seed_operators,
                   seed_policies)
@@ -55,6 +63,7 @@ ALLOWED_ORIGINS = ["http://127.0.0.1:8000", "http://localhost:8000"]
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    config.assert_boot_safe()
     _build_state()
     # The incident engine runs inside the decision, on a worker thread. Give it a
     # way back onto the event loop so an opened incident reaches the console the
@@ -67,10 +76,44 @@ async def lifespan(_app: FastAPI):
                                            for i in S.incidents.open_incidents()]}), loop)
 
     S.incidents.on_incident = announce
+
+    # Same pattern for handoffs: a ticket opens on whatever worker thread ran
+    # the decision, and the operator watching the console needs to see it then,
+    # not on the next poll. This is the "ping the operator" half of the handoff.
+    def announce_ticket(ticket) -> None:
+        asyncio.run_coroutine_threadsafe(ws_manager.broadcast(
+            {"type": "intervention", "data": ticket.digest()}), loop)
+
+    S.gateway.intervention.on_ticket = announce_ticket
     if auth_mod.using_dev_secret():
         print("[aegis] WARNING: AEGIS_SECRET is unset, using the development pepper. "
               "Set it before any deployment.", flush=True)
-    yield
+
+    # Live FX is opt-in. When off (the default, and always in tests) nothing
+    # below runs and the server makes no network calls: it serves the persisted
+    # last-known-good rates loaded in _build_state.
+    fx_stop: Optional[asyncio.Event] = None
+    fx_task: Optional[asyncio.Task] = None
+    if config.fx_live():
+        refresher = RateSource()
+        fx_stop = asyncio.Event()
+        # Best-effort warm start so the first decisions use live rates. A failure
+        # here is swallowed inside refresh_once and leaves the cached rates.
+        await asyncio.to_thread(refresher.refresh_once, S.fx, S.store)
+        fx_task = asyncio.create_task(
+            refresher.run(config.fx_refresh_seconds(), S.fx, S.store, fx_stop))
+
+    try:
+        yield
+    finally:
+        if fx_stop is not None:
+            fx_stop.set()
+        if fx_task is not None:
+            fx_task.cancel()
+            try:
+                await fx_task
+            except asyncio.CancelledError:
+                pass
 
 
 app = FastAPI(title="Aegis — Governance Control Plane for Financial Agents",
@@ -138,6 +181,9 @@ class AppState:
     fx: FXTable
     ledger: Ledger
     incidents: IncidentEngine
+    downstream: DownstreamRegistry
+    economics: EconomicsEngine
+    journeys: JourneyEngine
     metrics: Metrics
     limiter: RateLimiter
     agent_limiter: RateLimiter
@@ -174,6 +220,44 @@ class WSManager:
 ws_manager = WSManager()
 
 
+async def broadcast_live(message: dict) -> None:
+    """Fan-out point for events that represent real state changes. A decision
+    message is enriched before it goes out with what the decision physically
+    wrote: the audit record's chain hash and any ledger postings booked under
+    its sequence, with the balances they left behind. The console's
+    backend-writes panel renders these verbatim, so the audience is watching
+    actual database changes rather than a narration of them."""
+    if message.get("type") == "decision":
+        data = message.get("data") or {}
+        seq = data.get("seq")
+        if seq is not None:
+            try:
+                rec = S.audit.record(seq)
+                if rec is not None:
+                    data["hash"] = rec.hash
+                postings = []
+                # The posting for this decision was written moments ago, so it is
+                # within the newest handful of entries.
+                for entry in S.store.ledger_entries(limit=50):
+                    if entry.audit_seq != seq:
+                        continue
+                    debit = S.store.account(entry.debit_account)
+                    credit = S.store.account(entry.credit_account)
+                    postings.append({
+                        "debit": entry.debit_account,
+                        "debit_name": debit.name if debit else entry.debit_account,
+                        "debit_balance": debit.balance if debit else None,
+                        "credit": entry.credit_account,
+                        "credit_name": credit.name if credit else entry.credit_account,
+                        "credit_balance": credit.balance if credit else None,
+                        "amount_usd": entry.amount_usd,
+                    })
+                data["postings"] = postings
+            except Exception:
+                pass       # enrichment is presentation; the event still goes out
+    await ws_manager.broadcast(message)
+
+
 def _build_state() -> None:
     store = Store()
     S.store = store
@@ -197,17 +281,37 @@ def _build_state() -> None:
 
     S.policies = store.load_policies()
     S.config = store.load_config() or seed_config()
+    # The demo/rehearsal surface is gated by the environment, not by stored
+    # config: the console shows only real traffic unless AEGIS_DEMO_MODE is set.
+    S.config.demo_mode = config.demo_mode()
     S.fx = FXTable(store.load_rates() or None)
     S.control = ControlPlane(store)
     S.spend = SpendTracker(S.config.fleet_daily_cap, store)
     S.audit = AuditLog(store)
     S.ledger = Ledger(store)
     S.incidents = IncidentEngine(store, S.control, S.audit, S.config)
+    # Store-backed so a half-provisioned card survives a restart instead of
+    # reverting to "nothing ready".
+    S.downstream = DownstreamRegistry(store)
+    S.economics = EconomicsEngine()
     S.gateway = Gateway(policies=S.policies, spend=S.spend, control=S.control,
                         audit=S.audit, config=S.config, store=store, fx=S.fx,
-                        ledger=S.ledger, incidents=S.incidents)
+                        ledger=S.ledger, incidents=S.incidents,
+                        downstream=S.downstream, economics=S.economics)
+    # inline_grace gives real agent workers first claim on each task; the inline
+    # fallback runs a stage in-process only if no worker takes it in time.
+    S.journeys = JourneyEngine(S.gateway, broadcast_live,
+                               inline=config.inline_agents(),
+                               inline_grace=config.inline_grace_seconds())
+    # A crashed worker must not strand a journey: return its unfinished tasks to
+    # the pool so the fallback (or another worker) can pick them up.
+    store.reclaim_stale_tasks(older_than=time.time() - 120, now=time.time())
     # A restart is not a free rate-limit reset either.
     S.spend.rehydrate_velocity(S.audit.recent_velocity_events(), time.time())
+    # ...nor a free reset of the fleet's economics. Replayed from the chain so
+    # the value an agent has delivered survives a process restart the same way
+    # its spend counters do.
+    S.economics.rebuild(S.audit.query(limit=200_000))
     store.purge_expired_sessions(time.time())
 
 
@@ -378,11 +482,83 @@ async def agent_action(req: ActionRequest, agent_id: str = Depends(current_agent
     # decision, so the operator lost visibility exactly when volume spiked.
     decision = await run_in_threadpool(S.gateway.decide, req)
     S.metrics.record(decision.latency_ms)
-    await ws_manager.broadcast({"type": "decision", "data": decision.model_dump(mode="json")})
+    await broadcast_live({"type": "decision", "data": decision.model_dump(mode="json")})
     # Incidents are pushed by the engine's callback when one actually opens.
     # Querying the incident table on every action put a database round trip on
     # the hot path to answer a question whose answer almost never changes.
     return decision
+
+
+# --------------------------------------------------------------------------
+# The agent task queue: how a worker pulls its work and reports back
+# --------------------------------------------------------------------------
+# A worker holds its agent's bearer token, claims a task assigned to that agent,
+# submits the action through /v1/agent/action (so identity, policy and every
+# gate apply exactly as to any other agent call), then reports the outcome here.
+# It can only ever claim and complete its own tasks: the claim filters by the
+# token-derived agent id, and complete verifies ownership.
+@app.post("/v1/agent/tasks/claim")
+async def claim_task(agent_id: str = Depends(current_agent)):
+    if not S.agent_limiter.allow(f"agent:{agent_id}"):
+        S.metrics.rate_limited += 1
+        raise HTTPException(status_code=429, detail="rate limit exceeded")
+    task = await run_in_threadpool(S.store.claim_next_task, agent_id,
+                                   f"worker:{agent_id}", time.time())
+    if task is not None:
+        # The claim is a real queue write; the console shows it the moment a
+        # worker takes the task, before any decision exists.
+        await broadcast_live({"type": "task", "data": {
+            "task_id": task["id"], "journey_id": task.get("journey_id"),
+            "stage": task.get("stage_key"), "agent_id": agent_id,
+            "action": task["action"], "status": "claimed",
+            "claimed_by": f"worker:{agent_id}"}})
+    return {"task": task_mod.public_task(task) if task else None}
+
+
+class TaskResultBody(BaseModel):
+    decision_seq: Optional[int] = None
+    outcome: Optional[str] = None      # ALLOW | DENY | HOLD, from the gateway
+    reason: str = ""
+    reasoning: str = ""                # the agent's own natural-language rationale
+    model: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    status: Optional[str] = None       # optional override; else derived from outcome
+
+
+@app.post("/v1/agent/tasks/{task_id}/complete")
+async def complete_task(task_id: int, body: TaskResultBody,
+                        agent_id: str = Depends(current_agent)):
+    task = S.store.task(task_id)
+    if task is None or task["agent_id"] != agent_id:
+        raise HTTPException(status_code=404, detail="task not found for this agent")
+    status = body.status or task_mod.OUTCOME_TO_STATUS.get(body.outcome or "", "error")
+    cost = pricing.cost_usd(body.model, body.input_tokens, body.output_tokens)
+    S.store.complete_task(
+        task_id, status=status, decision_seq=body.decision_seq, outcome=body.outcome,
+        reason=body.reason[:500], agent_reasoning=body.reasoning[:1000],
+        model=body.model[:60], input_tokens=max(0, body.input_tokens),
+        output_tokens=max(0, body.output_tokens), token_cost_usd=cost, now=time.time())
+    await broadcast_live({"type": "task", "data": {
+        "task_id": task_id, "journey_id": task.get("journey_id"),
+        "stage": task.get("stage_key"), "agent_id": agent_id,
+        "action": task.get("action"), "status": status,
+        "decision_seq": body.decision_seq, "token_cost_usd": cost,
+        "reasoning": body.reasoning[:1000], "model": body.model}})
+    return {"ok": True, "status": status}
+
+
+@app.get("/admin/tasks")
+async def list_tasks(journey_id: str = "",
+                     principal: Principal = Depends(requires(auth_mod.P_VIEW))):
+    """The operator's view of the queue for one journey: which agent ran which
+    stage, with what reasoning and what the gateway decided."""
+    rows = S.store.tasks_for_journey(journey_id) if journey_id else []
+    return {"tasks": [task_mod.public_task(r) | {
+        "status": r["status"], "outcome": r["outcome"], "reason": r["reason"],
+        "reasoning": r["agent_reasoning"], "model": r["model"],
+        "token_cost_usd": r["token_cost_usd"], "claimed_by": r["claimed_by"],
+        "decision_seq": r["decision_seq"]} for r in rows]}
 
 
 @app.get("/v1/decision/{seq}")
@@ -410,6 +586,107 @@ async def decision_detail(seq: int, request: Request):
     out["ledger"] = [e.model_dump(mode="json") for e in S.store.ledger_entries(limit=500)
                      if e.audit_seq == seq]
     return out
+
+
+# --------------------------------------------------------------------------
+# The card journey — the customer-facing surface
+# --------------------------------------------------------------------------
+# These three are the only unauthenticated endpoints that cause agent actions,
+# because the actor is a prospect and a prospect has no credentials. What keeps
+# that safe is that they cannot choose the agent, the action, the counterparty or
+# the policy: they can start their own journey and read their own journey, and
+# every action it triggers goes through the same pipeline as everything else. A
+# journey id is an unguessable handle, and the response carries only what the
+# applicant is entitled to see.
+class ApplicantProfile(BaseModel):
+    """What the application form collects. Stored on the journey and used by the
+    credit decision (the approved line is derived from stated income); never
+    surfaced to any other applicant or to unauthenticated readers."""
+    email: str = ""
+    phone: str = ""
+    date_of_birth: str = ""
+    address: str = ""
+    city: str = ""
+    region: str = ""
+    postal_code: str = ""
+    employment: str = ""
+    annual_income: float = 0.0
+    housing_payment: float = 0.0
+
+
+class JourneyStartBody(BaseModel):
+    applicant: str = "Maya Chandra"
+    product: str = "Platinum Card"
+    requested_line: float = DEFAULT_LINE
+    profile: Optional[ApplicantProfile] = None
+
+
+class DisputeBody(BaseModel):
+    amount: float = DEFAULT_DISPUTE
+    merchant: str = "Northgate Electronics"
+
+
+def _journey_rate_key(request: Request) -> str:
+    return f"journey:{request.client.host if request.client else 'unknown'}"
+
+
+@app.post("/v1/journey/start")
+async def journey_start(body: JourneyStartBody, request: Request):
+    if not S.limiter.allow(_journey_rate_key(request)):
+        S.metrics.rate_limited += 1
+        raise HTTPException(status_code=429, detail="rate limit exceeded")
+    applicant = (body.applicant or "").strip()[:60] or "Applicant"
+    product = (body.product or "").strip()[:40] or "Platinum Card"
+    line = max(0.0, min(body.requested_line, 1_000_000.0))
+    profile = None
+    if body.profile is not None:
+        profile = {k: (v.strip()[:80] if isinstance(v, str) else v)
+                   for k, v in body.profile.model_dump().items()}
+        profile["annual_income"] = max(0.0, min(float(profile["annual_income"] or 0.0),
+                                                10_000_000.0))
+        profile["housing_payment"] = max(0.0, min(float(profile["housing_payment"] or 0.0),
+                                                  1_000_000.0))
+    try:
+        journey = S.journeys.create(applicant, line, product, profile=profile)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    asyncio.create_task(S.journeys.run_onboarding(journey))
+    return S.journeys.public(journey)
+
+
+@app.get("/v1/journey/{journey_id}")
+async def journey_state(journey_id: str):
+    journey = S.journeys.get(journey_id)
+    if journey is None:
+        raise HTTPException(status_code=404, detail="journey not found")
+    return S.journeys.public(journey)
+
+
+@app.post("/v1/journey/{journey_id}/dispute")
+async def journey_dispute(journey_id: str, body: DisputeBody, request: Request):
+    if not S.limiter.allow(_journey_rate_key(request)):
+        S.metrics.rate_limited += 1
+        raise HTTPException(status_code=429, detail="rate limit exceeded")
+    journey = S.journeys.get(journey_id)
+    if journey is None:
+        raise HTTPException(status_code=404, detail="journey not found")
+    if not journey.card_active:
+        raise HTTPException(status_code=409, detail="the card is not active yet")
+    if journey.dispute_open:
+        raise HTTPException(status_code=409, detail="a dispute is already open")
+    amount = max(0.0, min(body.amount, 100_000.0))
+    merchant = (body.merchant or "").strip()[:60] or "an unrecognized merchant"
+    asyncio.create_task(S.journeys.run_dispute(journey, amount, merchant))
+    return S.journeys.public(journey)
+
+
+@app.get("/admin/journeys")
+async def list_journeys(principal: Principal = Depends(requires(auth_mod.P_VIEW))):
+    """The operator's view: every journey in flight, so the console can say which
+    customer a decision on the feed actually belongs to. Carries the workflow
+    history and handoff record the customer view deliberately withholds."""
+    return {"journeys": [S.journeys.operator_public(j)
+                         for j in S.journeys.journeys.values()]}
 
 
 # --------------------------------------------------------------------------
@@ -503,6 +780,73 @@ async def reconcile_offline(body: ReconcileBody, agent_id: str = Depends(current
 
 
 # --------------------------------------------------------------------------
+# Agent credential lifecycle: register, rotate, deactivate
+# --------------------------------------------------------------------------
+# Tokens are minted here and the plaintext is returned exactly once, in the
+# response body, never stored and never logged. This is what replaces the
+# cleartext agent_tokens.json: that file remains only a local-dev convenience
+# for the sample workers, and production issues a token through this endpoint and
+# injects it into the worker's environment.
+class RegisterAgentBody(BaseModel):
+    agent_id: str
+    name: str = ""
+    owner: str = ""
+
+
+@app.post("/admin/agents/register")
+async def register_agent(body: RegisterAgentBody,
+                         principal: Principal = Depends(requires(auth_mod.P_AGENT_REGISTER))):
+    agent_id = (body.agent_id or "").strip()
+    if not agent_id or len(agent_id) > 64:
+        raise HTTPException(status_code=422, detail="agent_id required, max 64 chars")
+    if S.store.agent(agent_id) is not None:
+        raise HTTPException(status_code=409, detail="agent already exists; rotate instead")
+    token = S.authn.issue_agent_token(agent_id, body.name.strip(), body.owner.strip())
+    # A newly registered agent holds no policy, so it default-denies every action
+    # until a risk officer authors one. Least privilege by construction.
+    if agent_id not in S.policies:
+        empty = Policy(agent_id=agent_id, name=body.name.strip() or agent_id,
+                       description="Registered agent, no policy authored yet "
+                                   "(default-deny).", updated_by=principal.id,
+                       updated_at=time.time())
+        S.policies[agent_id] = empty
+        S.store.save_policy(empty)
+    _audit_operator(principal, event_type=EventType.CONTROL, agent_id=agent_id,
+                    action="agent.register",
+                    reason=f"Agent {agent_id} registered by {principal.id}")
+    await ws_manager.broadcast({"type": "control", "data": {"event": "agent_registered",
+                                                            "agent_id": agent_id}})
+    return {"ok": True, "agent_id": agent_id, "token": token,
+            "note": "This token is shown once. Store it in the worker's environment now."}
+
+
+@app.post("/admin/agents/{agent_id}/rotate")
+async def rotate_agent(agent_id: str,
+                       principal: Principal = Depends(requires(auth_mod.P_AGENT_REGISTER))):
+    token = S.authn.rotate_agent_token(agent_id)
+    if token is None:
+        raise HTTPException(status_code=404, detail="unknown agent")
+    _audit_operator(principal, event_type=EventType.CONTROL, agent_id=agent_id,
+                    action="agent.rotate",
+                    reason=f"Token for {agent_id} rotated by {principal.id}; prior token invalid")
+    return {"ok": True, "agent_id": agent_id, "token": token,
+            "note": "Prior token no longer resolves. This one is shown once."}
+
+
+@app.post("/admin/agents/{agent_id}/deactivate")
+async def deactivate_agent(agent_id: str,
+                           principal: Principal = Depends(requires(auth_mod.P_AGENT_REGISTER))):
+    """Disable the agent's credential entirely. Distinct from revoke: revoke is a
+    fast operational halt in control_state, this retires the identity."""
+    if not S.authn.set_agent_active(agent_id, False):
+        raise HTTPException(status_code=404, detail="unknown agent")
+    _audit_operator(principal, event_type=EventType.CONTROL, agent_id=agent_id,
+                    action="agent.deactivate", outcome=Outcome.DENY,
+                    reason=f"Credential for {agent_id} deactivated by {principal.id}")
+    return {"ok": True, "agent_id": agent_id, "active": False}
+
+
+# --------------------------------------------------------------------------
 # Admin / control plane
 # --------------------------------------------------------------------------
 def _agents_summary() -> list[dict]:
@@ -527,11 +871,21 @@ def admin_state() -> dict:
         "agents": _agents_summary(),
         "control": S.control.status(),
         "config": S.config.model_dump(),
+        # What this instance actually runs on, so the console can state it
+        # instead of the footer carrying a stale claim.
+        "runtime": {"db": S.store.backend, "env": config.env()},
         "spend": S.spend.fleet_snapshot(),
         "counts": S.audit.counts(),
         "pending": S.gateway.pending_list(),
+        # Digests only. The full handoff payload is a screenful per ticket and
+        # this endpoint is polled once a second.
+        "interventions": [t.digest() for t in S.gateway.intervention.open_tickets()],
         "incidents": [i.model_dump(mode="json") for i in S.incidents.open_incidents()],
         "accounts": [a.model_dump(mode="json") for a in S.ledger.accounts()],
+        # Fleet economics. Totals and flags only: the per-agent detail lives
+        # behind the dossier endpoint so the once-a-second poll stays small.
+        "economics": S.economics.fleet_totals(),
+        "economic_flags": S.economics.flags(S.policies),
         "server_time": time.time(),
     }
 
@@ -564,6 +918,64 @@ async def metrics(principal: Principal = Depends(requires(auth_mod.P_VIEW))):
                                     / S.config.fleet_daily_cap, 4)
                               if S.config.fleet_daily_cap else None),
         "uptime_s": round(now - S.metrics.started_at, 1),
+    }
+
+
+# ---- the agent dossier ---------------------------------------------------
+@app.get("/admin/agent/{agent_id}/dossier")
+async def agent_dossier(agent_id: str,
+                        principal: Principal = Depends(requires(auth_mod.P_VIEW))):
+    """Everything the control plane knows about one actor, in one place.
+
+    The rest of the console is a view onto *decisions* and answers "was this
+    action allowed, and why". That is the safety question. This answers the
+    governance question a bank has to settle separately: should this agent hold
+    this authority, at this cost, given what breaks without it. Four sections,
+    all derived from the enforcement chain rather than declared anywhere:
+
+    * **authority** — the grant diffed against every attempt ever observed, so
+      an unused permission is a finding rather than a spreadsheet exercise
+    * **behaviour** — which control is actually binding on this agent's denials
+    * **economics** — modeled unit values times real counts, labelled as such
+    * **blast radius** — which stages and which in-flight applicants stall if an
+      operator revokes it, computed from the journey's prerequisite edges
+    """
+    policy = S.policies.get(agent_id)
+    if not policy:
+        raise HTTPException(status_code=404, detail="unknown agent")
+
+    recent = [r.model_dump(mode="json") for r in
+              S.audit.query(agent_id=agent_id, limit=2_000)[-12:][::-1]]
+    return {
+        "agent_id": agent_id,
+        "name": policy.name,
+        "description": policy.description,
+        "policy_version": policy.version,
+        "policy_updated_at": policy.updated_at,
+        "policy_updated_by": policy.updated_by,
+        "revoked": S.control.is_revoked(agent_id),
+        "revoke_reason": S.control.revocation_reason(agent_id),
+        "caps": policy.caps.model_dump(),
+        "sod_conflicts": policy.sod_conflicts,
+        "daily_spent": S.spend.agent_spent(agent_id),
+        "mcc_spent": S.spend.agent_mcc_spent(agent_id),
+        "authority": S.economics.authority_review(policy),
+        "economics": S.economics.agent_economics(agent_id),
+        "blast_radius": blast_radius(agent_id, S.journeys.journeys),
+        "recent_decisions": recent,
+        "open_incidents": [i.model_dump(mode="json")
+                           for i in S.incidents.open_incidents()
+                           if i.agent_id == agent_id],
+    }
+
+
+@app.get("/admin/economics")
+async def fleet_economics(principal: Principal = Depends(requires(auth_mod.P_VIEW))):
+    """Fleet-wide economics, per agent. Modeled unit values, real counts."""
+    return {
+        "totals": S.economics.fleet_totals(),
+        "agents": S.economics.summary(sorted(S.policies)),
+        "flags": S.economics.flags(S.policies),
     }
 
 
@@ -838,7 +1250,7 @@ async def approve(seq: int, principal: Principal = Depends(requires(auth_mod.P_A
     d = await run_in_threadpool(S.gateway.approve_pending, seq, principal.id)
     if d is None:
         raise HTTPException(status_code=404, detail="not found")
-    await ws_manager.broadcast({"type": "decision", "data": d.model_dump(mode="json")})
+    await broadcast_live({"type": "decision", "data": d.model_dump(mode="json")})
     return d
 
 
@@ -847,8 +1259,87 @@ async def reject(seq: int, principal: Principal = Depends(requires(auth_mod.P_AP
     d = await run_in_threadpool(S.gateway.reject_pending, seq, principal.id)
     if d is None:
         raise HTTPException(status_code=404, detail="not found")
-    await ws_manager.broadcast({"type": "decision", "data": d.model_dump(mode="json")})
+    await broadcast_live({"type": "decision", "data": d.model_dump(mode="json")})
     return d
+
+
+# --------------------------------------------------------------------------
+# Operator intervention — the handoff queue
+# --------------------------------------------------------------------------
+# The approval queue above answers "may this payment go out". This queue answers
+# "a pipeline has stopped, here is everything about it, what do you want to do".
+# The two are bound: resolving a ticket resolves its hold, and resolving a hold
+# from the queue above closes its ticket, so neither surface can leave the other
+# holding a decision that has already been made.
+@app.get("/admin/interventions")
+async def list_interventions(principal: Principal = Depends(requires(auth_mod.P_VIEW))):
+    S.gateway.expire_holds()          # drives the TTL, and with it ticket expiry
+    return {"persona": intervention_mod.OPERATOR_PERSONA,
+            "open": [t.digest() for t in S.gateway.intervention.open_tickets()]}
+
+
+@app.get("/admin/interventions/history")
+async def intervention_history(limit: int = 100,
+                               principal: Principal = Depends(requires(auth_mod.P_VIEW))):
+    return {"tickets": [t.digest() | {"pipeline_outcome": t.pipeline_outcome,
+                                      "notes": t.notes}
+                        for t in S.gateway.intervention.history(limit=min(limit, 500))]}
+
+
+@app.get("/admin/interventions/telemetry")
+async def intervention_telemetry(principal: Principal = Depends(requires(auth_mod.P_VIEW))):
+    """How often the fleet stops, why, how long a human takes and what they
+    decide. A handoff layer that is never measured is a handoff layer nobody
+    can tell is mis-tuned."""
+    return S.gateway.intervention.telemetry()
+
+
+@app.get("/admin/interventions/{ticket_id}")
+async def get_intervention(ticket_id: str,
+                           principal: Principal = Depends(requires(auth_mod.P_VIEW))):
+    ticket = S.gateway.intervention.ticket(ticket_id)
+    if ticket is None:
+        raise HTTPException(status_code=404, detail="no such intervention ticket")
+    return ticket.model_dump(mode="json")
+
+
+@app.post("/admin/interventions/{ticket_id}/resolve")
+async def resolve_intervention(ticket_id: str, body: OperatorResolution,
+                               principal: Principal = Depends(requires(auth_mod.P_APPROVE))):
+    """Answer a handoff. The body is validated against the same schema the
+    ticket publishes, so a console, the CLI and a pager integration are all
+    held to one contract."""
+    ticket = S.gateway.intervention.ticket(ticket_id)
+    if ticket is None:
+        raise HTTPException(status_code=404, detail="no such intervention ticket")
+    # Halting the fleet is a fleet-operator power. Reaching it through the
+    # intervention queue must not be a way for an approver to acquire it.
+    if (body.verdict == InterventionVerdict.EMERGENCY_STOP
+            and not principal.can(auth_mod.P_CONTROL_STOP)):
+        raise HTTPException(
+            status_code=403,
+            detail=(f"role '{principal.role.value}' may resolve interventions but not "
+                    f"halt the fleet ('{auth_mod.P_CONTROL_STOP}' required). Use ABORT "
+                    f"to stop this pipeline alone."))
+    # The same dual control the approval queue enforces: whoever wrote the
+    # policy governing this agent does not get to release its actions.
+    if ticket.hold_seq is not None:
+        block = _sod_block_for_hold(ticket.agent_id, principal)
+        if block:
+            raise HTTPException(status_code=403, detail=block)
+    try:
+        resolved = await run_in_threadpool(
+            S.gateway.intervention.resolve, ticket_id, body, principal.id)
+    except intervention_mod.InterventionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    # No _audit_operator call here on purpose. The engine already writes an
+    # operator-attributed `intervention.resolved` record carrying the verdict,
+    # the deltas, the time held and what the gateway did with it — strictly more
+    # than this endpoint knows. A second record for the same act would make the
+    # chain double-count every human decision.
+    await broadcast_live({"type": "intervention",
+                          "data": resolved.digest()})
+    return resolved.model_dump(mode="json")
 
 
 # --------------------------------------------------------------------------
@@ -965,7 +1456,7 @@ async def demo_run(body: ScenarioBody,
                     action="demo.run",
                     reason=f"Scenario '{body.scenario}' started by {principal.id}")
     asyncio.create_task(demo_mod.run_scenario(body.scenario, S.gateway,
-                                              ws_manager.broadcast))
+                                              broadcast_live))
     return {"ok": True, "scenario": body.scenario, "streaming": True}
 
 
@@ -978,7 +1469,10 @@ async def demo_reset(principal: Principal = Depends(requires(auth_mod.P_DEMO))):
         raise HTTPException(status_code=404, detail="demo mode is off")
     S.store.reset_runtime()
     S.audit.reset()
-    S.gateway.reset()
+    S.gateway.reset()          # also clears downstream provisioning state
+    S.journeys.reset()
+    S.incidents.reset()        # rolling denial windows, not just the incident table
+    S.economics.reset()        # value, cost and blocked-value tallies
     S.control.reload()
     S.spend = SpendTracker(S.config.fleet_daily_cap, S.store)
     S.gateway.spend = S.spend
@@ -1032,6 +1526,19 @@ def index():
 @app.get("/app.js")
 def app_js():
     return FileResponse(FRONTEND / "app.js", media_type="application/javascript",
+                        headers=_NO_CACHE)
+
+
+@app.get("/journey")
+def journey_page():
+    """The customer screen. Unauthenticated by design: the person looking at it
+    is a prospect, not an operator, and the page can only reach its own journey."""
+    return FileResponse(FRONTEND / "journey.html", headers=_NO_CACHE)
+
+
+@app.get("/journey.js")
+def journey_js():
+    return FileResponse(FRONTEND / "journey.js", media_type="application/javascript",
                         headers=_NO_CACHE)
 
 

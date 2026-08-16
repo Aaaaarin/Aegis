@@ -15,6 +15,7 @@ from __future__ import annotations
 import time
 from typing import Optional
 
+import downstream
 from models import (ActionRequest, AllowRule, CheckResult, Conditions, Policy)
 
 # Separation-of-duties: actions that must not be held by the same agent.
@@ -24,6 +25,12 @@ from models import (ActionRequest, AllowRule, CheckResult, Conditions, Policy)
 SOD_PAIRS: set[tuple[str, str]] = {
     ("payee.create", "payment.approve"),
     ("payment.initiate", "payment.approve"),
+    # The agent that screens an applicant cannot be the agent that grants them
+    # credit. Without this, one compromised agent approves its own fraudulent
+    # application end to end and every individual action looks legitimate.
+    ("fraud.screen", "credit.decision"),
+    # The agent that opens a dispute cannot be the one that rules on it.
+    ("dispute.file", "dispute.approve"),
 }
 
 
@@ -55,6 +62,12 @@ def validate_policy(policy: Policy) -> list[str]:
         cond = rule.conditions
         if cond.time_window is not None and parse_window(cond.time_window) is None:
             errors.append(f"rule '{rule.action}': time_window '{cond.time_window}' is malformed")
+        if cond.requires_ready:
+            unknown = downstream.unknown_systems(cond.requires_ready)
+            if unknown:
+                errors.append(
+                    f"rule '{rule.action}': unknown downstream system(s) {sorted(unknown)}; "
+                    f"known systems are {sorted(downstream.DOWNSTREAM_SYSTEMS)}")
         if (cond.counterparty_allowlist is not None and cond.counterparty_denylist
                 and set(cond.counterparty_allowlist) & set(cond.counterparty_denylist)):
             both = sorted(set(cond.counterparty_allowlist) & set(cond.counterparty_denylist))

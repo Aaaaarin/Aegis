@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Aegis — Governance Control Plane</title>
+  <title>Aegis · Governance Control Plane</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 28'%3E%3Cpath d='M12 1 22 5v8c0 7-4.4 11.6-10 13C6.4 24.6 2 20 2 13V5l10-4z' fill='%23E8590C'/%3E%3Cpath d='M8 13.5l3 3 5.5-6' stroke='%230b0d12' stroke-width='2.4' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
   <!-- Set the theme before anything paints, so there is no flash of the wrong
        theme on load. Defaults to the OS preference until the operator picks
        one explicitly, then that choice sticks (localStorage). -->
@@ -126,10 +127,38 @@
     #feed::-webkit-scrollbar-thumb:hover { background:var(--ink-3); }
     .pulse-halt { animation:ph 1.1s ease-in-out infinite; }
     @keyframes ph { 0%,100%{opacity:1} 50%{opacity:.55} }
+
+    /* Backend writes: the same slim scroll treatment as the feed. */
+    #syslog {
+      max-height:280px;
+      scrollbar-width:thin;
+      scrollbar-color:var(--scroll-thumb) transparent;
+    }
+    #syslog::-webkit-scrollbar { width:6px; }
+    #syslog::-webkit-scrollbar-track { background:transparent; }
+    #syslog::-webkit-scrollbar-thumb {
+      background:var(--scroll-thumb); border-radius:8px; border:1px solid var(--card);
+    }
+
+    /* A value that just changed gets one neutral pulse. Motion means an event,
+       and the event here is a real state change the poll just observed. Neutral
+       on purpose: color stays reserved for decision outcomes. */
+    @keyframes valtick { 0% { background:var(--line); } 100% { background:transparent; } }
+    .tick { animation:valtick .9s ease-out; border-radius:4px; }
     .drawer { position:fixed; top:0; right:0; height:100%; width:min(520px,92vw); z-index:60;
               background:var(--card); border-left:1px solid var(--line); overflow-y:auto;
               transform:translateX(100%); transition:transform .16s ease; }
     .drawer.open { transform:translateX(0); }
+    /* The agent card is the way into the dossier, so it has to read as one.
+       Border weight only: DESIGN.md keeps color for decision outcomes. */
+       The `:root` prefix is not decoration: the light theme overrides the card's
+       arbitrary-hex border class at higher specificity, so a bare
+       `.agent-card:hover` would lose the cascade and the affordance would exist
+       in dark mode only. */
+    .agent-card { cursor:pointer; transition:border-color .12s ease; }
+    :root .agent-card:hover,
+    :root .agent-card:focus-visible { border-color:var(--ink-3) !important; }
+    .agent-card:focus-visible { outline:2px solid var(--ink-3); outline-offset:2px; }
     .modal { position:fixed; inset:0; z-index:70; background:var(--modal-overlay);
              display:flex; align-items:center; justify-content:center; }
     .row-tamper { background:var(--row-tamper-bg); }
@@ -224,18 +253,31 @@
 
   <main class="max-w-[1520px] mx-auto px-8 py-8 grid grid-cols-12 gap-6">
 
-    <!-- Demo control -->
+    <!-- Live traffic. Every decision below is a real agent acting through the
+         gateway; applications originate from the customer screen. -->
     <section class="col-span-12">
       <div class="card px-6 py-4 flex flex-wrap items-center gap-3">
-        <span class="card-title mr-2">Run on stage</span>
-        <button data-scenario="fleet" class="scenarioBtn btn btn-ghost px-4 py-2 text-sm">Normal fleet</button>
-        <button data-scenario="rogue" class="scenarioBtn btn btn-ghost px-4 py-2 text-sm">Rogue agent</button>
-        <button data-scenario="laundering" class="scenarioBtn btn btn-ghost px-4 py-2 text-sm">Risk laundering</button>
-        <button data-scenario="currency" class="scenarioBtn btn btn-ghost px-4 py-2 text-sm">Currency confusion</button>
-        <button data-scenario="benchmark" class="scenarioBtn btn btn-ghost px-4 py-2 text-sm">Benchmark</button>
+        <span class="card-title mr-2">Live traffic</span>
+        <span class="text-sm" style="color:var(--ink-3)">Applications start on the customer screen and the fleet carries them. No canned runs.</span>
         <div class="flex-1"></div>
         <span id="demoNote" class="text-sm" style="color:var(--ink-2)"></span>
-        <button id="resetBtn" class="btn btn-ghost px-4 py-2 text-sm">Reset demo state</button>
+        <button id="startAppBtn" class="btn btn-ghost px-4 py-2 text-sm">Start an application</button>
+        <a href="/journey" target="_blank" rel="noopener"
+           class="btn btn-solid px-4 py-2 text-sm">Open customer screen</a>
+      </div>
+      <!-- Rehearsal only. Hidden unless the server runs with AEGIS_DEMO_MODE=1,
+           the offline/stage fallback that replays scripted traffic. -->
+      <div id="demoBar" class="card px-6 py-4 mt-3 flex flex-wrap items-center gap-3 hidden">
+        <span class="card-title mr-2" style="color:var(--accent)">Rehearsal (demo mode)</span>
+        <button data-scenario="fleet" class="scenarioBtn btn btn-ghost px-3 py-1.5 text-sm">Normal fleet</button>
+        <button data-scenario="journey_blocked" class="scenarioBtn btn btn-ghost px-3 py-1.5 text-sm">Downstream down</button>
+        <button data-scenario="injected" class="scenarioBtn btn btn-ghost px-3 py-1.5 text-sm">Injected agent</button>
+        <button data-scenario="overblocked" class="scenarioBtn btn btn-ghost px-3 py-1.5 text-sm">Over-blocked</button>
+        <button data-scenario="laundering" class="scenarioBtn btn btn-ghost px-3 py-1.5 text-sm">Risk laundering</button>
+        <button data-scenario="currency" class="scenarioBtn btn btn-ghost px-3 py-1.5 text-sm">Currency confusion</button>
+        <button data-scenario="benchmark" class="scenarioBtn btn btn-ghost px-3 py-1.5 text-sm">Benchmark</button>
+        <div class="flex-1"></div>
+        <button id="resetBtn" class="btn btn-ghost px-3 py-1.5 text-sm">Reset runtime</button>
       </div>
     </section>
 
@@ -276,9 +318,22 @@
       <div class="card p-6">
         <div class="flex items-baseline justify-between mb-5">
           <h2 class="card-title">Agent fleet and per-agent permissions</h2>
-          <span class="text-xs" style="color:var(--ink-3)">revoke halts one agent, caps enforced in real time</span>
+          <span class="text-xs" style="color:var(--ink-3)">click an agent for its dossier</span>
         </div>
         <div id="agents" class="grid sm:grid-cols-2 gap-4"></div>
+      </div>
+
+      <!-- Fleet economics. The console's other panels all answer "was this
+           action allowed". This one answers "is this agent worth running", and
+           it is the only place in the stack that can, because the PEP is the
+           only component that sees allowed and denied actions alike. -->
+      <div class="card p-6">
+        <div class="flex items-baseline justify-between mb-5">
+          <h2 class="card-title">Fleet economics</h2>
+          <span class="text-xs" style="color:var(--ink-3)">modeled unit values, measured counts</span>
+        </div>
+        <div id="econTotals" class="grid grid-cols-2 sm:grid-cols-4 gap-4"></div>
+        <div id="econFlags" class="mt-5 space-y-3"></div>
       </div>
 
       <div class="card p-6">
@@ -295,6 +350,22 @@
           <span class="text-xs" style="color:var(--ink-3)">click a row for the control trace</span>
         </div>
         <div id="feed" class="flex-1 overflow-y-auto space-y-1.5 pr-1 text-sm"></div>
+      </div>
+
+      <!-- The raw system activity behind the feed. The feed says what was
+           decided; this says what each decision physically wrote: task queue
+           rows, audit chain appends with their hash, ledger postings with the
+           balances they left. Nothing here is narrated; it is the change. -->
+      <div class="card p-6">
+        <div class="flex items-baseline justify-between mb-5">
+          <h2 class="card-title">Backend writes</h2>
+          <span class="text-xs" style="color:var(--ink-3)">the database changes behind each decision, live</span>
+        </div>
+        <div id="syslog" class="overflow-y-auto space-y-1 pr-1 text-[12px] mono"></div>
+        <div id="syslogEmpty" class="text-sm" style="color:var(--ink-3)">
+          Waiting for traffic. Every task insert, worker claim, audit append and
+          ledger posting lands here the moment it happens.
+        </div>
       </div>
 
       <div class="card p-6">
@@ -342,7 +413,7 @@
             <tbody id="auditBody"></tbody>
           </table>
           <div id="auditEmpty" class="hidden py-8 text-center text-sm" style="color:var(--ink-3)">
-            No audit records yet. Run a scenario above and every decision lands here.
+            No audit records yet. Start an application, or open the customer screen, and every decision lands here.
           </div>
         </div>
       </div>
@@ -413,6 +484,23 @@
     </div>
   </aside>
 
+  <!-- Agent dossier: the console's only view onto an actor rather than a
+       decision. Authority, behaviour, economics and blast radius, every section
+       derived from the enforcement chain rather than declared anywhere. -->
+  <aside id="agentDrawer" class="drawer" aria-hidden="true">
+    <div class="p-6">
+      <div class="flex items-start justify-between mb-5">
+        <div>
+          <h2 class="card-title">Agent dossier</h2>
+          <div id="adTitle" class="text-lg font-semibold mt-1"></div>
+          <div id="adSub" class="text-sm mono mt-1" style="color:var(--ink-2)"></div>
+        </div>
+        <button id="adClose" class="btn btn-ghost px-3 py-1.5 text-sm" aria-label="Close agent dossier">Close</button>
+      </div>
+      <div id="adBody" class="space-y-7"></div>
+    </div>
+  </aside>
+
   <!-- Confirmation for the most important control in the product -->
   <div id="confirmModal" class="modal hidden">
     <div class="card p-7 w-[480px]">
@@ -429,7 +517,7 @@
   </div>
 
   <footer class="text-center text-xs py-8" style="color:var(--ink-3)">
-    Aegis · Amex Hackathon 2026 · in-process PDP (OPA/Cedar-swappable) · SQLite audit (Postgres-swappable) · assets served locally
+    Aegis · Amex Hackathon 2026 · in-process PDP (OPA/Cedar-swappable) · <span id="footDb">hash-chained audit store</span> · assets served locally
   </footer>
 
   <script src="/app.js"></script>

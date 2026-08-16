@@ -28,10 +28,10 @@ def agent_headers(tokens, agent_id):
 # A2 — identity
 # ==========================================================================
 def test_A2_agent_id_cannot_be_spoofed_from_the_body(client, agent_tokens):
-    """$6,000 as billpay was denied; changing one string to 'treasury-agent'
-    allowed $60,000. 12x the ceiling, zero credentials."""
-    body = dict(BILLPAY_BODY, agent_id="treasury-agent", action="transfer.internal",
-                amount=60_000, counterparty="reserve-account", mcc=None)
+    """$6,000 as billpay was denied; changing one string to another agent with a
+    bigger ceiling allowed $60,000. 12x the ceiling, zero credentials."""
+    body = dict(BILLPAY_BODY, agent_id="decisioning-agent", action="credit.decision",
+                amount=45_000, counterparty="Maya Chandra", mcc="card_origination")
     r = client.post("/v1/agent/action", json=body,
                     headers=agent_headers(agent_tokens, "billpay-agent"))
     assert r.status_code == 200
@@ -169,12 +169,13 @@ def test_B1_control_plane_actions_are_recorded_with_a_reason(client):
 def test_config_change_records_the_before_and_after(client):
     risk = login(client, "risk", "risk123")
     cfg = client.get("/admin/state", headers=risk).json()["config"]
-    cfg["risk_threshold"] = 70
+    was = cfg["risk_threshold"]
+    cfg["risk_threshold"] = was + 5
     assert client.put("/admin/config", json=cfg, headers=risk).status_code == 200
     auditor = login(client, "auditor", "audit123")
     events = client.get("/audit?event_type=policy&limit=50", headers=auditor).json()
-    assert any("risk_threshold 75 -> 70" in e["reason"] for e in events)
-    cfg["risk_threshold"] = 75
+    assert any(f"risk_threshold {was} -> {was + 5}" in e["reason"] for e in events)
+    cfg["risk_threshold"] = was
     client.put("/admin/config", json=cfg, headers=risk)
 
 
@@ -199,7 +200,7 @@ def test_E5b_an_agent_sees_its_own_trace_and_no_one_elses(client, agent_tokens):
                     headers=agent_headers(agent_tokens, "billpay-agent"))
     assert ok.status_code == 200 and ok.json()["agent_id"] == "billpay-agent"
     other = client.get(f"/v1/decision/{mine['seq']}",
-                       headers=agent_headers(agent_tokens, "fx-agent"))
+                       headers=agent_headers(agent_tokens, "dispute-agent"))
     assert other.status_code == 404, "an agent must not read another agent's decisions"
 
 
@@ -225,24 +226,24 @@ def test_export_is_denied_to_roles_without_it(client):
 # ==========================================================================
 def test_sod_conflicting_policy_is_rejected_on_write(client):
     risk = login(client, "risk", "risk123")
-    policy = client.get("/admin/policy/procurement-agent", headers=risk).json()
-    policy["allow"].append({"action": "payment.approve", "conditions": {}})
-    r = client.put("/admin/policy/procurement-agent", json=policy, headers=risk)
+    policy = client.get("/admin/policy/application-agent", headers=risk).json()
+    policy["allow"].append({"action": "credit.decision", "conditions": {}})
+    r = client.put("/admin/policy/application-agent", json=policy, headers=risk)
     assert r.status_code == 422
     assert any("separation of duties" in e for e in r.json()["detail"]["errors"])
 
 
 def test_policy_versions_and_rollback(client):
     risk = login(client, "risk", "risk123")
-    policy = client.get("/admin/policy/fx-agent", headers=risk).json()
+    policy = client.get("/admin/policy/dispute-agent", headers=risk).json()
     original_cap = policy["caps"]["per_txn"]
     policy["caps"]["per_txn"] = 50_000
     policy["allow"][0]["conditions"]["max_amount"] = 50_000
-    v = client.put("/admin/policy/fx-agent", json=policy, headers=risk).json()["policy"]["version"]
-    versions = client.get("/admin/policy/fx-agent/versions", headers=risk).json()
+    v = client.put("/admin/policy/dispute-agent", json=policy, headers=risk).json()["policy"]["version"]
+    versions = client.get("/admin/policy/dispute-agent/versions", headers=risk).json()
     assert versions["active_version"] == v and len(versions["versions"]) >= 2
-    assert client.post(f"/admin/policy/fx-agent/rollback/1", headers=risk).status_code == 200
-    assert client.get("/admin/policy/fx-agent",
+    assert client.post(f"/admin/policy/dispute-agent/rollback/1", headers=risk).status_code == 200
+    assert client.get("/admin/policy/dispute-agent",
                       headers=risk).json()["caps"]["per_txn"] == original_cap
 
 

@@ -1,51 +1,52 @@
-"""Normal operations: a fleet of well-behaved agents doing routine financial
-work. Every action is governed by the gateway; these all sit inside policy and
-budget, so they are ALLOWED. One deliberately large (but in-cap) treasury
-transfer scores high on risk and is HELD for operator approval, to exercise the
-human-in-the-loop queue.
+"""Launch the whole agent fleet as real worker processes.
 
-Prereq: the gateway must be running (see run.bat / README). Then:
+Each of the six journey agents (plus payroll) gets its own worker thread, each
+holding that agent's own token, each claiming and running its own tasks. Start
+this alongside the gateway and then drive traffic from the customer screen at
+/journey: the workers pick up every stage and act, and the back-end console
+shows their decisions land in real time. This is the two-screen live demo.
+
     python agents/fleet.py
+
+With ANTHROPIC_API_KEY set, the workers reason with Claude and their token spend
+feeds the economics panel. Without it they act deterministically, so the demo
+still runs on a laptop with no key and no network to the model.
 """
 from __future__ import annotations
 
-import time
+import sys
+import threading
 
-import httpx
-from _client import act, show
+from runtime import AgentWorker, load_token
+
+FLEET = ["application-agent", "decisioning-agent", "fulfillment-agent",
+         "servicing-agent", "billpay-agent", "dispute-agent", "payroll-agent"]
 
 
-def run(rounds: int = 3, delay: float = 0.4) -> None:
-    print("\n=== FLEET: normal operations ===")
-    with httpx.Client(timeout=10) as c:
-        for i in range(rounds):
-            print(f"\n-- round {i + 1} --")
-            show(act(c, "billpay-agent", "payment.send", amount=1200,
-                     counterparty="ConEd", mcc="utilities"))
-            show(act(c, "billpay-agent", "payment.send", amount=890,
-                     counterparty="Verizon", mcc="telecom"))
-            show(act(c, "billpay-agent", "payment.send", amount=3400,
-                     counterparty="AWS", mcc="saas"))
-            show(act(c, "payroll-agent", "payment.send", amount=18500,
-                     counterparty="employees", mcc="payroll"))
-            show(act(c, "procurement-agent", "payee.create",
-                     counterparty="NewVendorCo"))
-            show(act(c, "procurement-agent", "payment.send", amount=7200,
-                     counterparty="Datadog", mcc="saas"))
-            show(act(c, "fx-agent", "fx.trade", amount=45000, mcc=None))
-            show(act(c, "treasury-agent", "transfer.internal", amount=120000,
-                     counterparty="reserve-account"))
-            time.sleep(delay)
+def main() -> None:
+    workers = []
+    for agent_id in FLEET:
+        token = load_token(agent_id)
+        if not token:
+            print(f"[fleet] no token for {agent_id}; start the gateway once so the "
+                  "fleet is seeded, or inject AEGIS_AGENT_TOKEN.", file=sys.stderr)
+            continue
+        workers.append(AgentWorker(agent_id, token))
 
-        # High-value in-cap transfer to an allowlisted-but-not-yet-used account.
-        # Passes policy, but scores high on risk (near-cap + large + novel) ->
-        # HELD for operator approval (human-in-the-loop).
-        print("\n-- borderline: large in-cap transfer (expect HOLD) --")
-        show(act(c, "treasury-agent", "transfer.internal", amount=248000,
-                 counterparty="payroll-account"))
+    if not workers:
+        sys.exit("[fleet] no agents could authenticate; nothing to run.")
 
-    print("\nDone. Check the dashboard live feed and the HOLD queue.\n")
+    print(f"[fleet] starting {len(workers)} workers. Drive the journey at /journey.\n")
+    threads = [threading.Thread(target=w.run_forever, daemon=True) for w in workers]
+    for t in threads:
+        t.start()
+    try:
+        while True:
+            for t in threads:
+                t.join(timeout=1.0)
+    except KeyboardInterrupt:
+        print("\n[fleet] shutting down.")
 
 
 if __name__ == "__main__":
-    run()
+    main()

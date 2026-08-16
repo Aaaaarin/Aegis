@@ -1,5 +1,7 @@
 __pycache__/
 *.pyc
+.env
+backend/.env
 backend/aegis.db
 backend/aegis.db-shm
 backend/aegis.db-wal
@@ -10,3 +12,5 @@ venv/
 docs/benchmark-results.json
 ~$*
 *.tmp
+node_modules/
+submission/package-lock.json

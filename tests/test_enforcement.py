@@ -58,11 +58,20 @@ def test_default_deny_ungranted_action():
 
 
 def test_separation_of_duties():
-    # procurement-agent can payee.create, so it must NOT be able to payment.approve.
-    p = {x.agent_id: x for x in seed_policies()}["procurement-agent"]
-    p.allow.append(type(p.allow[0])(action="payment.approve"))  # pretend it was granted
-    conflict = policy_engine.sod_conflict(p.allowed_actions(), "payment.approve")
-    assert conflict == "payee.create"
+    # application-agent screens the applicant, so it must NOT be able to decide
+    # their credit. Without this one agent approves its own fraudulent
+    # application end to end and every individual action looks legitimate.
+    p = {x.agent_id: x for x in seed_policies()}["application-agent"]
+    conflict = policy_engine.sod_conflict(p.allowed_actions(), "credit.decision")
+    assert conflict == "fraud.screen"
+
+
+def test_separation_of_duties_denies_at_request_time():
+    g = build_gateway()
+    d = g.decide(req("application-agent", "credit.decision", amount=15_000,
+                     counterparty="Maya Chandra", mcc="card_origination"))
+    assert d.outcome == Outcome.DENY
+    assert "separation-of-duties" in d.reason.lower()
 
 
 # ---- spend caps ----------------------------------------------------------
@@ -143,11 +152,66 @@ def test_happy_path_allow():
 
 
 def test_high_risk_holds():
-    g = build_gateway(threshold=75, hitl=True)
-    d = g.decide(req("treasury-agent", "transfer.internal", amount=248000,
-                     counterparty="payroll-account"))
+    g = build_gateway(hitl=True)
+    d = g.decide(req("dispute-agent", "credit.provisional", amount=9_800,
+                     counterparty="Maya Chandra", mcc="dispute"))
     assert d.outcome == Outcome.HOLD
     assert d.seq in g.pending
+
+
+# ---- downstream readiness ------------------------------------------------
+def test_card_cannot_activate_before_downstreams_are_ready():
+    """The control that protects the customer rather than the bank: a card that
+    goes live before the authorization host holds its line declines on the first
+    swipe, and no permission or spend control catches that."""
+    g = build_gateway()
+    d = g.decide(req("fulfillment-agent", "card.activate",
+                     metadata={"journey_id": "j-test"}))
+    assert d.outcome == Outcome.DENY
+    assert "not ready" in d.reason.lower()
+    trace = [c for c in d.checks if c.name == "downstream_ready"]
+    assert trace and not trace[0].passed
+
+
+def test_card_activates_once_every_downstream_reports_ready():
+    from downstream import ACTIVATION_REQUIRES
+    g = build_gateway()
+    for system in ACTIVATION_REQUIRES:
+        p = g.decide(req("fulfillment-agent", "downstream.provision",
+                         metadata={"journey_id": "j-test", "system": system}))
+        assert p.outcome == Outcome.ALLOW
+    d = g.decide(req("fulfillment-agent", "card.activate",
+                     metadata={"journey_id": "j-test"}))
+    assert d.outcome == Outcome.ALLOW
+
+
+def test_readiness_is_per_applicant():
+    """One applicant's finished provisioning must not activate another's card."""
+    from downstream import ACTIVATION_REQUIRES
+    g = build_gateway()
+    for system in ACTIVATION_REQUIRES:
+        g.decide(req("fulfillment-agent", "downstream.provision",
+                     metadata={"journey_id": "j-ready", "system": system}))
+    assert g.decide(req("fulfillment-agent", "card.activate",
+                        metadata={"journey_id": "j-ready"})).outcome == Outcome.ALLOW
+    other = g.decide(req("fulfillment-agent", "card.activate",
+                         metadata={"journey_id": "j-other"}))
+    assert other.outcome == Outcome.DENY
+
+
+def test_agent_cannot_self_certify_readiness_while_revoked():
+    """Readiness flips only as a consequence of an ALLOWed provisioning action,
+    so an agent that cannot act cannot mark anything ready."""
+    from downstream import ACTIVATION_REQUIRES
+    g = build_gateway()
+    g.control.revoke("fulfillment-agent")
+    for system in ACTIVATION_REQUIRES:
+        d = g.decide(req("fulfillment-agent", "downstream.provision",
+                         metadata={"journey_id": "j-test", "system": system}))
+        assert d.outcome == Outcome.DENY
+    g.control.restore("fulfillment-agent")
+    assert g.decide(req("fulfillment-agent", "card.activate",
+                        metadata={"journey_id": "j-test"})).outcome == Outcome.DENY
 
 
 def test_unknown_agent_default_deny():

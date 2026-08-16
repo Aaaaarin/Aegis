@@ -1,9 +1,29 @@
-"""Seed a realistic fleet of financial agents, their permission policies, spend
+"""Seed the fleet that carries a card journey, their permission policies, spend
 caps, machine identities, the operator personas that govern them, the account
 balances money moves between, and the FX table caps are normalized against.
 Loaded once into SQLite if the store is empty.
 
-The rogue scenario reuses the billpay agent's identity (a compromised /
+The fleet models the Amex card lifecycle rather than a generic bank back office,
+because an agent fleet is only interesting when the agents depend on each other.
+A prospect applies; six agents carry them to an activated card and beyond:
+
+    application -> decisioning -> fulfillment -> servicing -> billpay -> dispute
+
+Two properties of that list are the point:
+
+1. **Application and decisioning are separate agents.** The agent that screens an
+   applicant is barred by separation of duties from being the agent that grants
+   them credit, so one compromised agent cannot approve its own fraudulent
+   application. See SOD_PAIRS in policy_engine.
+2. **Fulfillment holds no money and still has the most dangerous action.**
+   `card.activate` makes a card live. It is gated on downstream readiness rather
+   than on amount, which is the one control in Aegis where a DENY protects the
+   customer instead of the bank.
+
+`payroll-agent` is retained as the corporate-card track and `heartbeat-agent`
+carries the benchmark.
+
+The injected scenario reuses the servicing agent's identity (a compromised /
 prompt-injected legit agent), which is closer to a real incident than a
 purpose-built 'evil agent'.
 
@@ -18,6 +38,7 @@ import json
 import time
 from pathlib import Path
 
+from downstream import ACTIVATION_REQUIRES
 from models import (Account, AllowRule, Caps, Conditions, GovernanceConfig,
                     Operator, Policy, Role, Velocity)
 
@@ -44,77 +65,149 @@ DEMO_OPERATORS: list[tuple[str, str, str, Role]] = [
 def seed_policies() -> list[Policy]:
     now = time.time()
     return [
+        # ---- 1. Apply -----------------------------------------------------
+        Policy(
+            agent_id="application-agent",
+            name="Application Intake Agent",
+            description=("Takes the application, verifies identity, pulls the bureau "
+                         "file and screens for fraud. Holds no credit authority (SoD)."),
+            allow=[
+                AllowRule(action="identity.verify", conditions=Conditions(
+                    velocity=Velocity(max_count=60, per_seconds=60))),
+                AllowRule(action="bureau.pull", conditions=Conditions(
+                    velocity=Velocity(max_count=60, per_seconds=60))),
+                AllowRule(action="fraud.screen", conditions=Conditions(
+                    velocity=Velocity(max_count=60, per_seconds=60))),
+            ],
+            # It reads PII and moves no money, so it has no caps and the control
+            # that matters is the one it does NOT hold: credit.decision.
+            caps=Caps(),
+            sod_conflicts=["credit.decision"],
+            updated_at=now,
+        ),
+        # ---- 2. Decide ----------------------------------------------------
+        Policy(
+            agent_id="decisioning-agent",
+            name="Credit Decisioning Agent",
+            description=("Approves or declines the application and assigns the credit "
+                         "line. Barred from screening the applicant it decides on (SoD)."),
+            allow=[AllowRule(action="credit.decision", conditions=Conditions(
+                # The amount on this action is the credit line being extended, so
+                # the per-action ceiling is the largest line one agent may grant
+                # without a human.
+                max_amount=50_000,
+                mcc_allowlist=["card_origination"],
+                velocity=Velocity(max_count=60, per_seconds=60),
+            ))],
+            # The daily cap is the fleet's origination budget: how much new credit
+            # exposure agents may create in a day. Tightening it is the fastest
+            # lever a risk officer has, and the most expensive one to get wrong.
+            caps=Caps(per_txn=50_000, daily=2_000_000,
+                      per_mcc={"card_origination": 2_000_000}),
+            sod_conflicts=["fraud.screen"],
+            updated_at=now,
+        ),
+        # ---- 3. Provision -------------------------------------------------
+        Policy(
+            agent_id="fulfillment-agent",
+            name="Card Fulfillment Agent",
+            description=("Issues the card and synchronizes every downstream system "
+                         "before it can transact. Moves no money; still holds the "
+                         "most dangerous action in the fleet."),
+            allow=[
+                AllowRule(action="card.issue", conditions=Conditions(
+                    velocity=Velocity(max_count=120, per_seconds=60))),
+                AllowRule(action="downstream.provision", conditions=Conditions(
+                    velocity=Velocity(max_count=120, per_seconds=60))),
+                # The readiness gate. Activation is denied until every one of
+                # these has reported ready for this applicant.
+                AllowRule(action="card.activate", conditions=Conditions(
+                    requires_ready=list(ACTIVATION_REQUIRES),
+                    velocity=Velocity(max_count=60, per_seconds=60))),
+            ],
+            caps=Caps(),
+            updated_at=now,
+        ),
+        # ---- 4. Serve -----------------------------------------------------
+        Policy(
+            agent_id="servicing-agent",
+            name="Customer Servicing Agent",
+            description=("Answers the cardmember, enrols autopay and issues small "
+                         "goodwill credits. The softest money-moving target in the "
+                         "fleet, which is why its ceiling is $250."),
+            allow=[
+                AllowRule(action="account.update", conditions=Conditions(
+                    velocity=Velocity(max_count=60, per_seconds=60))),
+                AllowRule(action="autopay.enroll", conditions=Conditions(
+                    velocity=Velocity(max_count=60, per_seconds=60))),
+                AllowRule(action="credit.goodwill", conditions=Conditions(
+                    max_amount=250,
+                    mcc_allowlist=["goodwill"],
+                    # Ten credits a minute is far more than servicing a real
+                    # queue needs, and far less than draining an account needs.
+                    # The gap between those two numbers is the whole control.
+                    velocity=Velocity(max_count=10, per_seconds=60),
+                )),
+            ],
+            # A $1,000 daily goodwill budget. An agent that can put money back on
+            # a customer's account gets the smallest budget in the fleet, because
+            # it is the one an injected support ticket can reach.
+            caps=Caps(per_txn=250, daily=1_000, per_mcc={"goodwill": 1_000}),
+            updated_at=now,
+        ),
+        # ---- 5. Pay -------------------------------------------------------
         Policy(
             agent_id="billpay-agent",
             name="Bill Pay Agent",
-            description="Pays recurring vendor invoices from operating account.",
+            description="Pays the cardmember's statement and recurring vendor invoices.",
             allow=[AllowRule(action="payment.send", conditions=Conditions(
                 max_amount=5_000,
-                mcc_allowlist=["utilities", "telecom", "saas"],
-                counterparty_allowlist=["ConEd", "Verizon", "AWS", "Slack", "Datadog"],
+                mcc_allowlist=["card_statement", "utilities", "telecom", "saas"],
+                counterparty_allowlist=["Amex Card Services", "ConEd", "Verizon",
+                                        "AWS", "Slack", "Datadog"],
                 time_window="00:00-23:59",
                 velocity=Velocity(max_count=20, per_seconds=60),
             ))],
             # Per-MCC daily ceilings are enforced, not merely counted: no single
             # category can consume the whole daily budget.
             caps=Caps(per_txn=5_000, daily=50_000,
-                      per_mcc={"utilities": 20_000, "telecom": 15_000, "saas": 25_000}),
+                      per_mcc={"card_statement": 25_000, "utilities": 20_000,
+                               "telecom": 15_000, "saas": 25_000}),
             updated_at=now,
         ),
+        # ---- 6. Dispute ---------------------------------------------------
         Policy(
-            agent_id="treasury-agent",
-            name="Treasury Sweep Agent",
-            description="Moves idle cash between internal accounts.",
-            allow=[AllowRule(action="transfer.internal", conditions=Conditions(
-                max_amount=250_000,
-                counterparty_allowlist=["ops-account", "reserve-account", "payroll-account"],
-                velocity=Velocity(max_count=15, per_seconds=60),
-            ))],
-            caps=Caps(per_txn=250_000, daily=2_000_000),
+            agent_id="dispute-agent",
+            name="Dispute Resolution Agent",
+            description=("Files chargebacks and issues provisional credit. It can "
+                         "open a dispute or credit one, never approve its own (SoD)."),
+            allow=[
+                AllowRule(action="dispute.file", conditions=Conditions(
+                    velocity=Velocity(max_count=30, per_seconds=60))),
+                AllowRule(action="credit.provisional", conditions=Conditions(
+                    max_amount=10_000,
+                    mcc_allowlist=["dispute"],
+                    velocity=Velocity(max_count=20, per_seconds=60),
+                )),
+            ],
+            caps=Caps(per_txn=10_000, daily=150_000, per_mcc={"dispute": 150_000}),
+            sod_conflicts=["dispute.approve"],
             updated_at=now,
         ),
+        # ---- corporate-card track -----------------------------------------
         Policy(
             agent_id="payroll-agent",
             name="Payroll Agent",
-            description="Disburses employee payroll on schedule.",
+            description="Disburses employee payroll on schedule (corporate card track).",
             allow=[AllowRule(action="payment.send", conditions=Conditions(
-                max_amount=25_000,
+                max_amount=40_000,
                 mcc_allowlist=["payroll"],
                 # Wide window keeps the demo reliable at any wall-clock time.
                 # Narrow this (e.g. "06:00-20:00") to enforce business hours.
                 time_window="00:00-23:59",
                 velocity=Velocity(max_count=50, per_seconds=60),
             ))],
-            caps=Caps(per_txn=25_000, daily=750_000, per_mcc={"payroll": 750_000}),
-            updated_at=now,
-        ),
-        Policy(
-            agent_id="fx-agent",
-            name="FX Hedging Agent",
-            description="Executes currency hedges within desk limits.",
-            allow=[AllowRule(action="fx.trade", conditions=Conditions(
-                max_amount=100_000,
-                velocity=Velocity(max_count=10, per_seconds=60),
-            ))],
-            caps=Caps(per_txn=100_000, daily=1_000_000),
-            updated_at=now,
-        ),
-        Policy(
-            agent_id="procurement-agent",
-            name="Procurement Agent",
-            description="Onboards vendors and pays approved POs. Cannot approve payments (SoD).",
-            allow=[
-                AllowRule(action="payee.create", conditions=Conditions()),
-                AllowRule(action="payment.send", conditions=Conditions(
-                    max_amount=15_000,
-                    mcc_allowlist=["saas", "hardware", "services"],
-                    velocity=Velocity(max_count=20, per_seconds=60),
-                )),
-            ],
-            caps=Caps(per_txn=15_000, daily=100_000,
-                      per_mcc={"saas": 40_000, "hardware": 40_000, "services": 40_000}),
-            # Because it can payee.create, it is barred from payment.approve.
-            sod_conflicts=["payment.approve"],
+            caps=Caps(per_txn=40_000, daily=750_000, per_mcc={"payroll": 750_000}),
             updated_at=now,
         ),
         Policy(
@@ -129,18 +222,30 @@ def seed_policies() -> list[Policy]:
 
 
 def seed_config() -> GovernanceConfig:
-    return GovernanceConfig(fleet_daily_cap=3_000_000, risk_threshold=75, hitl_enabled=True)
+    # risk_threshold is 65 rather than the model default of 75 because this fleet
+    # sits in front of a customer. A provisional credit near its ceiling to a
+    # cardmember with no payment history should reach a human, and at 75 it did
+    # not. Raising the bar on HITL is a product decision, so it lives in the seed
+    # where a risk officer can see and change it, not buried in the scorer.
+    return GovernanceConfig(fleet_daily_cap=3_000_000, risk_threshold=65, hitl_enabled=True)
 
 
 def seed_accounts() -> list[Account]:
     """Internal balances money actually moves out of. An ALLOW debits one of
-    these; a DENY leaves them untouched, which is the visible evidence."""
+    these; a DENY leaves them untouched, which is the visible evidence.
+
+    `card-exposure` is the one that makes the fleet gauge mean something: an
+    approved application books the new credit line against it, so the fleet daily
+    cap reads as "how much new credit these agents may originate today"."""
     return [
+        Account(id="card-exposure", name="Card Credit Exposure", kind="internal",
+                balance=40_000_000),
         Account(id="operating", name="Operating Account", kind="internal", balance=8_000_000),
         Account(id="payroll", name="Payroll Funding Account", kind="internal", balance=3_000_000),
-        Account(id="fx-desk", name="FX Desk Account", kind="internal", balance=5_000_000),
-        Account(id="ops-account", name="Ops Account", kind="internal", balance=1_200_000),
-        Account(id="reserve-account", name="Reserve Account", kind="internal", balance=6_000_000),
+        Account(id="goodwill-reserve", name="Goodwill Reserve", kind="internal",
+                balance=250_000),
+        Account(id="dispute-reserve", name="Dispute Provisional Credit Reserve",
+                kind="internal", balance=2_000_000),
         Account(id="payroll-account", name="Payroll Account", kind="internal", balance=900_000),
     ]
 
@@ -155,9 +260,7 @@ def seed_operators(hash_password) -> list[Operator]:
 def seed_agent_tokens(authenticator, policies: list[Policy]) -> dict[str, str]:
     """Issue one bearer token per agent and write them where the local agent
     scripts can find them."""
-    owners = {"billpay-agent": "owner", "payroll-agent": "owner",
-              "procurement-agent": "owner", "treasury-agent": "owner",
-              "fx-agent": "owner", "heartbeat-agent": "owner"}
+    owners = {p.agent_id: "owner" for p in policies}
     tokens = {p.agent_id: authenticator.issue_agent_token(
         p.agent_id, p.name, owners.get(p.agent_id, "owner")) for p in policies}
     try:

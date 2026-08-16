@@ -20,6 +20,12 @@ from models import (ActionRequest, Caps, Conditions, Outcome, Policy, AllowRule,
 
 BILLPAY = dict(agent_id="billpay-agent", action="payment.send",
                counterparty="ConEd", mcc="utilities")
+# The fleet's canonical high-risk action: provisional credit on a disputed
+# charge, near its ceiling, to a cardmember with no payment history. Scores
+# above the HITL threshold on amount ratio plus counterparty novelty alone, so
+# it holds at 3pm in rehearsal and at 8pm on stage.
+PROVISIONAL = dict(agent_id="dispute-agent", action="credit.provisional",
+                   counterparty="Maya Chandra", mcc="dispute")
 
 
 # ==========================================================================
@@ -45,49 +51,43 @@ def test_A1b_spend_counter_never_moves_backwards(gw):
 def test_A3_emergency_stop_also_stops_approvals(gw):
     """The headline defect: money moved while the banner said the fleet was
     stopped, because approve_pending never re-checked the kill switch."""
-    held = gw.decide(req("treasury-agent", "transfer.internal", amount=248_000,
-                         counterparty="payroll-account"))
+    held = gw.decide(req(**PROVISIONAL, amount=9_800))
     assert held.outcome == Outcome.HOLD
     gw.control.emergency_stop("adversarial probe", by="ops")
     released = gw.approve_pending(held.seq, "approver")
     assert released.outcome == Outcome.DENY
     assert "emergency-stopped" in released.reason
-    assert gw.spend.agent_spent("treasury-agent") == 0
+    assert gw.spend.agent_spent("dispute-agent") == 0
 
 
 def test_A4_revoked_agent_cannot_move_money_through_a_stale_hold(gw):
-    held = gw.decide(req("treasury-agent", "transfer.internal", amount=248_000,
-                         counterparty="payroll-account"))
-    gw.control.revoke("treasury-agent", by="ops", reason="adversarial probe")
+    held = gw.decide(req(**PROVISIONAL, amount=9_800))
+    gw.control.revoke("dispute-agent", by="ops", reason="adversarial probe")
     released = gw.approve_pending(held.seq, "approver")
     assert released.outcome == Outcome.DENY and "revoked" in released.reason
 
 
 def test_A5_hold_approval_recheck_every_cap(gw):
-    """Treasury at exactly its $2,000,000 daily cap. Approving a stale $248,000
-    hold used to push it to $2,248,000 and record it as ALLOW."""
-    held = gw.decide(req("treasury-agent", "transfer.internal", amount=248_000,
-                         counterparty="payroll-account"))
-    gw.spend.reserve("treasury-agent", 2_000_000, None, time.time())
+    """The dispute agent at exactly its $150,000 daily cap. Approving a stale
+    $9,800 hold used to push it past the cap and record it as ALLOW."""
+    held = gw.decide(req(**PROVISIONAL, amount=9_800))
+    gw.spend.reserve("dispute-agent", 150_000, "dispute", time.time())
     released = gw.approve_pending(held.seq, "approver")
     assert released.outcome == Outcome.DENY
     assert "daily cap" in released.reason.lower()
-    assert gw.spend.agent_spent("treasury-agent") == 2_000_000
+    assert gw.spend.agent_spent("dispute-agent") == 150_000
 
 
 def test_A6_risk_laundering_no_longer_defeats_human_in_the_loop(gw):
     """A $1 warm-up payment used to shed the novelty penalty and turn an
-    identical $248,000 transfer from HOLD into ALLOW."""
-    cold = gw.decide(req("treasury-agent", "transfer.internal", amount=248_000,
-                         counterparty="payroll-account"))
+    identical near-ceiling credit from HOLD into ALLOW."""
+    cold = gw.decide(req(**PROVISIONAL, amount=9_800))
     assert cold.outcome == Outcome.HOLD
 
-    warmup = gw.decide(req("treasury-agent", "transfer.internal", amount=1,
-                           counterparty="payroll-account"))
+    warmup = gw.decide(req(**PROVISIONAL, amount=1))
     assert warmup.outcome == Outcome.ALLOW           # a $1 payment is genuinely low risk
 
-    again = gw.decide(req("treasury-agent", "transfer.internal", amount=248_000,
-                          counterparty="payroll-account"))
+    again = gw.decide(req(**PROVISIONAL, amount=9_800))
     assert again.outcome == Outcome.HOLD, "a token warm-up must not buy familiarity"
     novelty = [c for c in again.checks if c.name == "risk_score"][0]
     assert "novel_counterparty" in novelty.detail
@@ -139,9 +139,14 @@ def test_A10_malformed_time_window_fails_closed():
 # ==========================================================================
 # Class F — claims that did not match the code
 # ==========================================================================
-def test_F1_per_mcc_caps_are_enforced_not_just_counted(gw):
+def test_F1_per_mcc_caps_are_enforced_not_just_counted():
     """README pillar 2 sold per-MCC caps; _mcc_daily was incremented, displayed,
-    and compared to nothing."""
+    and compared to nothing.
+
+    HITL is off here so the per-MCC ceiling is what is being measured. With it
+    on, a payment at 80% of the per-transaction cap to a counterparty with no
+    history reaches a human first, which is correct and would hide the cap."""
+    gw = build_gateway(hitl=False)
     total = 0
     for _ in range(5):
         d = gw.decide(req("billpay-agent", "payment.send", amount=4_000,
@@ -232,20 +237,19 @@ def test_C4_emergency_stop_survives_a_restart(tmp_db):
     """The kill switch used to be defeated by a crash loop."""
     g1 = build_gateway(tmp_db)
     g1.control.emergency_stop("halt before restart", by="ops")
-    g1.control.revoke("fx-agent", by="ops", reason="probe")
+    g1.control.revoke("dispute-agent", by="ops", reason="probe")
     g1.store.close()
 
     g2 = build_gateway(tmp_db)
     assert g2.control.is_halted()
-    assert g2.control.is_revoked("fx-agent")
+    assert g2.control.is_revoked("dispute-agent")
     d = g2.decide(req(**BILLPAY, amount=10))
     assert d.outcome == Outcome.DENY
 
 
 def test_C2_holds_survive_a_restart(tmp_db):
     g1 = build_gateway(tmp_db)
-    held = g1.decide(req("treasury-agent", "transfer.internal", amount=248_000,
-                         counterparty="payroll-account"))
+    held = g1.decide(req(**PROVISIONAL, amount=9_800))
     assert held.outcome == Outcome.HOLD
     g1.store.close()
 
@@ -256,8 +260,7 @@ def test_C2_holds_survive_a_restart(tmp_db):
 def test_C2b_holds_escalate_then_auto_deny():
     gw = build_gateway(hold_ttl_seconds=100)
     now = time.time()
-    held = gw.decide(req("treasury-agent", "transfer.internal", amount=248_000,
-                         counterparty="payroll-account"), now=now)
+    held = gw.decide(req(**PROVISIONAL, amount=9_800), now=now)
     gw.expire_holds(now + 60)
     assert gw.pending[held.seq].status == HoldStatus.ESCALATED
     gw.expire_holds(now + 101)
@@ -285,10 +288,11 @@ def test_D4_counts_never_raises_on_an_unexpected_outcome(gw):
     gw.decide(req(**BILLPAY, amount=100))
     counts = gw.audit.counts()
     assert set(["ALLOW", "DENY", "HOLD", "total"]).issubset(counts)
-    gw.store._conn.execute(
+    gw.store._db.execute(
         "INSERT INTO audit (seq, timestamp, agent_id, actor_type, actor_id, event_type, "
         "outcome, record_json) VALUES (99999, 0, 'x', 'agent', 'x', 'decision', "
         "'SOMETHING_NEW', '{}')")
+    gw.store._db.commit()
     gw.store._commit()
     assert gw.audit.counts()["total"] >= 2
 

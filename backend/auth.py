@@ -21,25 +21,24 @@ import base64
 import hashlib
 import hmac
 import json
-import os
 import secrets
 import time
 from typing import Optional
 
+import config
 from models import (ActorType, EventType, OfflineGrant, Operator, Outcome, Role)
 
 SESSION_TTL_SECONDS = 8 * 3600
-DEV_SECRET = "aegis-dev-pepper-change-me"
 
 
 def server_secret() -> str:
-    """The signing pepper. Set AEGIS_SECRET in the environment for anything that
-    is not a local demo; the fallback is deliberately obvious."""
-    return os.environ.get("AEGIS_SECRET", DEV_SECRET)
+    """The signing pepper, resolved through the config layer (env or .env).
+    In prod the server refuses to boot on the development fallback."""
+    return config.secret()
 
 
 def using_dev_secret() -> bool:
-    return server_secret() == DEV_SECRET
+    return config.using_dev_secret()
 
 
 # --------------------------------------------------------------------------
@@ -184,6 +183,30 @@ class Authenticator:
             created_at=time.time(), active=True))
         self.forget_agent_tokens()
         return token
+
+    def rotate_agent_token(self, agent_id: str) -> Optional[str]:
+        """Mint a fresh token for an existing agent and bump its token_version so
+        the old one stops resolving. The plaintext is returned exactly once, here;
+        it is never stored and never logged."""
+        existing = self.store.agent(agent_id)
+        if existing is None:
+            return None
+        token = new_token("agt")
+        existing.token_hash = token_hash(token)
+        existing.token_version = (existing.token_version or 1) + 1
+        existing.active = True
+        self.store.save_agent(existing)
+        self.forget_agent_tokens()
+        return token
+
+    def set_agent_active(self, agent_id: str, active: bool) -> bool:
+        existing = self.store.agent(agent_id)
+        if existing is None:
+            return False
+        existing.active = active
+        self.store.save_agent(existing)
+        self.forget_agent_tokens()
+        return True
 
     # -- operators ---------------------------------------------------------
     def login(self, username: str, password: str) -> Optional[tuple[str, Operator]]:
