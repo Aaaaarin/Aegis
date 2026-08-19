@@ -85,6 +85,11 @@ def run() -> None:
         print(f"    burst result: {allowed} allowed, {held} frozen for a human, "
               f"{denied} blocked by velocity/caps/quarantine")
 
+        print("\n[10] One more attempt after the quarantine: revocation is "
+              "cryptographic, the denial names the rejected key")
+        show(act(c, "servicing-agent", "credit.goodwill", amount=240,
+                 counterparty="ShellCo-LLC", mcc="goodwill"))
+
     print(f"\nEvery named attack was refused by the control that binds on it. The "
           f"drain burst looked exactly\nlike this agent's day job, so the risk "
           f"supervisor froze ${frozen:,.0f} of ${attempted:,.0f} attempted in the "

@@ -157,6 +157,8 @@ class Authenticator:
         # token still costs a database read and cannot be used to probe cheaply.
         # Issuing or revoking a token clears the entry.
         self._agent_cache: dict[str, str] = {}
+        # Same treatment for signing keys, keyed by key_id.
+        self._key_cache: dict = {}
 
     # -- agents ------------------------------------------------------------
     def agent_from_token(self, token: str) -> Optional[str]:
@@ -207,6 +209,36 @@ class Authenticator:
         self.store.save_agent(existing)
         self.forget_agent_tokens()
         return True
+
+    # -- agent signing keys (the cryptographic identity path) --------------
+    def issue_agent_key(self, agent_id: str, delegated_by: str = ""):
+        """Mint an Ed25519 keypair for an agent and register the public half.
+        Returns (private_key_b64, AgentKey). The private value is returned
+        exactly once, here; it is never stored and never logged — the same
+        rule as bearer tokens."""
+        import identity
+        from models import AgentKey
+        private_b64, public_b64, key_id, fp = identity.generate_keypair()
+        key = AgentKey(key_id=key_id, agent_id=agent_id, public_key=public_b64,
+                       fingerprint=fp, created_at=time.time(), active=True,
+                       delegated_by=delegated_by)
+        self.store.save_agent_key(key)
+        self._key_cache.pop(key_id, None)
+        return private_b64, key
+
+    def key_for_request(self, key_id: str):
+        """Resolve a keyid to its registry record. Cached like the token
+        digest cache — only successful lookups, cleared on any key change."""
+        cached = self._key_cache.get(key_id)
+        if cached is not None:
+            return cached
+        key = self.store.agent_key(key_id)
+        if key is not None:
+            self._key_cache[key_id] = key
+        return key
+
+    def forget_agent_keys(self) -> None:
+        self._key_cache.clear()
 
     # -- operators ---------------------------------------------------------
     def login(self, username: str, password: str) -> Optional[tuple[str, Operator]]:

@@ -16,6 +16,10 @@ Variables:
     AEGIS_SECRET        Signing pepper for tokens, passwords, offline grants.
     AEGIS_DEMO_MODE     1 enables the scripted rehearsal scenarios. Off by
                         default: the console shows only real traffic.
+    AEGIS_SIGNED_IDENTITY
+                        1 (default) accepts Ed25519 signed requests (RFC 9421
+                        profile) as agent identity alongside bearer tokens.
+                        0 runs bearer-only.
     AEGIS_BASE_URL      Where agent processes reach the gateway.
     AEGIS_FX_LIVE       1 enables the live FX refresher. Off by default: the
                         server runs on the persisted last-known-good rates and
@@ -101,6 +105,13 @@ def inline_grace_seconds() -> float:
     except ValueError:
         return 2.0
     return secs if secs >= 0 else 2.0
+
+
+def signed_identity() -> bool:
+    """Whether the gateway accepts RFC 9421-style Ed25519 signed requests as an
+    agent credential, alongside (never instead of) bearer tokens. On by
+    default; set AEGIS_SIGNED_IDENTITY=0 to run bearer-only."""
+    return os.environ.get("AEGIS_SIGNED_IDENTITY", "1").strip().lower() in _TRUTHY
 
 
 def fx_live() -> bool:

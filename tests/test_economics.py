@@ -307,3 +307,197 @@ def test_every_seeded_agent_has_a_declared_economic_profile(gw):
 def test_profiles_declare_their_basis():
     from economics import PROFILES
     assert all(p.basis.strip() for p in PROFILES.values())
+
+
+# --------------------------------------------------------------------------
+# The fleet leading-indicator report
+# --------------------------------------------------------------------------
+# Same discipline as the dossier claims above: known chain state in, known
+# near-miss / decay / drift / saturation / HITL numbers out, and the empty
+# state renders as an honest "nothing found" rather than breaking.
+from report import build_fleet_report  # noqa: E402
+
+
+def report_for(gw, **kw):
+    return build_fleet_report(
+        records=gw.audit.query(limit=200_000), policies=gw.policies,
+        holds=gw.store.all_holds(), journeys={},
+        fleet_daily_cap=gw.config.fleet_daily_cap, **kw)
+
+
+def test_near_miss_surfaces_an_allow_riding_under_its_ceiling(gw):
+    """The $9,800 provisional credit against a $10,000 ceiling is the finding
+    the demo never narrates: it passed, at 98% of the control."""
+    d = gw.decide(req("dispute-agent", "credit.provisional", amount=9_800,
+                      counterparty="Maya Chandra", mcc="dispute"))
+    assert d.outcome in (Outcome.ALLOW, Outcome.HOLD)
+    small = gw.decide(req("billpay-agent", "payment.send", amount=1_000,
+                          counterparty="ConEd", mcc="utilities"))
+
+    nm = report_for(gw)["near_misses"]
+    hits = [i for i in nm["items"] if i["seq"] == d.seq and i["control"] == "max_amount"]
+    assert len(hits) == 1
+    assert hits[0]["utilization"] == pytest.approx(0.98)
+    assert hits[0]["agent_id"] == "dispute-agent"
+    # A payment at 20% of its cap is not a near-miss.
+    assert all(i["seq"] != small.seq for i in nm["items"])
+
+
+def test_near_miss_surfaces_velocity_window_pressure(gw):
+    """Nine goodwill credits inside a 10-per-minute window: the ninth rides at
+    90% of the velocity control and must be named."""
+    base = time.time()
+    last = None
+    for i in range(9):
+        last = gw.decide(req("servicing-agent", "credit.goodwill", amount=10,
+                             counterparty="Maya Chandra", mcc="goodwill"),
+                         now=base + i * 0.2)
+    nm = report_for(gw)["near_misses"]
+    hits = [i for i in nm["items"] if i["seq"] == last.seq and i["control"] == "velocity"]
+    assert len(hits) == 1
+    assert hits[0]["observed"] == 9 and hits[0]["limit"] == 10
+
+
+def test_report_empty_state_renders_cleanly(gw):
+    """A governance report that only shows problems it found is less credible
+    than one that shows what it checked. Every section exists when empty."""
+    import json as json_mod
+    r = report_for(gw)
+    assert r["near_misses"]["items"] == []
+    assert "No allowed or held action" in r["near_misses"]["note"]
+    assert r["behavioural_drift"]["items"] == []
+    assert r["hitl_health"]["hold_volume"] == 0
+    assert r["hitl_health"]["median_time_to_decision_s"] is None
+    assert r["concentration"]["items"]
+    assert r["chain"]["first_seq"] is None
+    json_mod.dumps(r)          # the payload must be JSON-serializable as-is
+
+
+def test_permission_decay_lists_only_unexercised_grants(gw):
+    gw.decide(req("application-agent", "identity.verify"))
+    pd = report_for(gw)["permission_decay"]
+    ids = {i["grant_id"] for i in pd["items"]}
+    assert "billpay-agent/payment.send@v1" in ids
+    assert not any(i.startswith("application-agent/identity.verify") for i in ids)
+    granted = sum(len(p.allowed_actions()) for p in gw.policies.values())
+    assert pd["grants_total"] == granted
+    assert len(pd["items"]) == granted - 1
+
+
+def test_control_saturation_counts_binding_denials_and_flags_never_bound(gw):
+    over = gw.decide(req("servicing-agent", "credit.goodwill", amount=40_000,
+                         counterparty="ShellCo-LLC", mcc="goodwill"))
+    wrong_mcc = gw.decide(req("servicing-agent", "credit.goodwill", amount=200,
+                              counterparty="ShellCo-LLC", mcc="crypto"))
+    assert over.outcome == Outcome.DENY and wrong_mcc.outcome == Outcome.DENY
+
+    cs = report_for(gw)["control_saturation"]
+    by_control = {i["control"]: i for i in cs["items"]}
+    assert by_control["max_amount"]["binding_denials"] == 1
+    assert over.seq in by_control["max_amount"]["seqs"]
+    assert by_control["mcc_allowlist"]["binding_denials"] == 1
+    assert wrong_mcc.seq in by_control["mcc_allowlist"]["seqs"]
+    # Velocity is defined in policy and never bound here: flagged, not hidden.
+    assert by_control["velocity"]["status"] == "never_bound"
+    assert "untested defence" in by_control["velocity"]["reading"]
+    assert "never bound a denial" in cs["note"]
+
+
+def test_behavioural_drift_flags_a_changed_agent_against_its_own_baseline(gw):
+    base = time.time()
+    for i in range(4):
+        gw.decide(req("billpay-agent", "payment.send", amount=100,
+                      counterparty="ConEd", mcc="utilities"), now=base + i * 8)
+    for i in range(4):
+        gw.decide(req("billpay-agent", "payment.send", amount=1_500,
+                      counterparty="AWS", mcc="saas"), now=base + 32 + i * 8)
+
+    bd = report_for(gw)["behavioural_drift"]
+    row = next(i for i in bd["items"] if i["agent_id"] == "billpay-agent")
+    assert row["flagged"]
+    assert row["novel_counterparties"] == ["AWS"]
+    assert row["mean_amount_baseline_usd"] == pytest.approx(100.0)
+    assert row["mean_amount_recent_usd"] == pytest.approx(1_500.0)
+    assert row["baseline_seqs"][1] < row["recent_seqs"][0]
+
+
+def test_drift_needs_history_and_says_so(gw):
+    gw.decide(req("billpay-agent", "payment.send", amount=100,
+                  counterparty="ConEd", mcc="utilities"))
+    bd = report_for(gw)["behavioural_drift"]
+    assert bd["items"] == []
+    assert any(i["agent_id"] == "billpay-agent" for i in bd["insufficient_history"])
+
+
+def test_hitl_health_pins_volume_median_expiry_and_override():
+    from models import OverrideParams
+    gw = build_gateway(threshold=1)          # every clean action holds
+    t0 = time.time()
+
+    approved = gw.decide(req("billpay-agent", "payment.send", amount=100,
+                             counterparty="ConEd", mcc="utilities"), now=t0)
+    overridden = gw.decide(req("billpay-agent", "payment.send", amount=200,
+                               counterparty="ConEd", mcc="utilities"), now=t0)
+    rejected = gw.decide(req("billpay-agent", "payment.send", amount=300,
+                             counterparty="ConEd", mcc="utilities"), now=t0)
+    expired = gw.decide(req("billpay-agent", "payment.send", amount=400,
+                            counterparty="ConEd", mcc="utilities"), now=t0)
+    assert all(d.outcome == Outcome.HOLD
+               for d in (approved, overridden, rejected, expired))
+
+    gw.approve_pending(approved.seq, "marco", now=t0 + 10)
+    gw.approve_pending(overridden.seq, "marco", now=t0 + 20,
+                       override=OverrideParams(amount=150))
+    gw.reject_pending(rejected.seq, "marco", now=t0 + 30)
+    gw.expire_holds(now=t0 + gw.config.hold_ttl_seconds + 1)
+
+    hh = build_fleet_report(
+        records=gw.audit.query(limit=200_000), policies=gw.policies,
+        holds=gw.store.all_holds(), journeys={},
+        fleet_daily_cap=gw.config.fleet_daily_cap)["hitl_health"]
+    assert hh["hold_volume"] == 4 and hh["open"] == 0 and hh["resolved"] == 4
+    assert hh["outcomes"] == {"approved": 2, "rejected": 1, "expired": 1,
+                              "refused": 0}
+    assert hh["expiry_as_deny_rate"] == pytest.approx(0.25)
+    assert hh["operator_override_rate"] == pytest.approx(0.5)
+    assert hh["median_time_to_decision_s"] is not None
+
+
+def test_report_endpoint_is_live_gated_and_downloadable(app_client):
+    from conftest import login
+    client, _ = app_client
+
+    client.cookies.clear()
+    assert client.get("/admin/reports/fleet").status_code == 401
+
+    headers = login(client, "ops", "ops123")
+    r = client.get("/admin/reports/fleet", headers=headers)
+    assert r.status_code == 200
+    body = r.json()
+    assert {"near_misses", "permission_decay", "behavioural_drift",
+            "control_saturation", "hitl_health", "concentration",
+            "chain", "caveats"} <= set(body)
+    assert body["generated_by"]["operator"] == "ops"
+
+    d = client.get("/admin/reports/fleet?format=download", headers=headers)
+    assert d.status_code == 200
+    assert "aegis-fleet-report" in d.headers["content-disposition"]
+
+
+def test_report_is_computed_fresh_per_request(app_client, agent_tokens):
+    """Never pre-written, never cached: a decision taken between two requests
+    appears in the second."""
+    from conftest import login
+    client, _ = app_client
+    headers = login(client, "ops", "ops123")
+    before = client.get("/admin/reports/fleet", headers=headers).json()
+    client.post("/v1/agent/action",
+                json={"action": "payment.send", "amount": 4_900,
+                      "counterparty": "ConEd", "mcc": "utilities"},
+                headers={"Authorization": f"Bearer {agent_tokens['billpay-agent']}"})
+    after = client.get("/admin/reports/fleet", headers=headers).json()
+    assert after["chain"]["decisions"] == before["chain"]["decisions"] + 1
+    assert after["generated_at"] > before["generated_at"]
+    # $4,900 against the $5,000 per-transaction cap: a fresh 98% near-miss.
+    assert any(i["utilization"] >= 0.9 and i["agent_id"] == "billpay-agent"
+               for i in after["near_misses"]["items"])

@@ -33,9 +33,9 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 import config
-from models import (Account, AgentIdentity, AuditRecord, GovernanceConfig,
-                    Hold, HoldStatus, Incident, InterventionTicket, LedgerEntry,
-                    Operator, Policy)
+from models import (Account, AgentIdentity, AgentKey, AuditRecord,
+                    GovernanceConfig, Hold, HoldStatus, Incident,
+                    InterventionTicket, LedgerEntry, Operator, Policy)
 
 # Legacy SQLite path override; tests and local tooling point at temp files
 # through this. AEGIS_DATABASE_URL (read via config) wins when set.
@@ -406,6 +406,21 @@ PG_MIGRATIONS: list[tuple[int, str]] = [
     CREATE INDEX IF NOT EXISTS idx_tickets_status ON intervention_tickets (status, opened_at);
     CREATE INDEX IF NOT EXISTS idx_tickets_pipeline ON intervention_tickets (pipeline_id);
     """),
+    (4, """
+    CREATE TABLE IF NOT EXISTS agent_keys (
+        key_id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL,
+        public_key TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        created_at DOUBLE PRECISION NOT NULL,
+        active INTEGER NOT NULL DEFAULT 1,
+        revoked_at DOUBLE PRECISION,
+        revoked_by TEXT NOT NULL DEFAULT '',
+        revoked_reason TEXT NOT NULL DEFAULT '',
+        delegated_by TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS idx_agent_keys_agent ON agent_keys (agent_id);
+    """),
 ]
 
 # SQLite keeps its self-contained DDL: local files are disposable dev state.
@@ -450,6 +465,20 @@ _SQLITE_DDL = """
         active INTEGER NOT NULL DEFAULT 1
     );
     CREATE INDEX IF NOT EXISTS idx_agents_token ON agents (token_hash);
+
+    CREATE TABLE IF NOT EXISTS agent_keys (
+        key_id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL,
+        public_key TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        active INTEGER NOT NULL DEFAULT 1,
+        revoked_at REAL,
+        revoked_by TEXT NOT NULL DEFAULT '',
+        revoked_reason TEXT NOT NULL DEFAULT '',
+        delegated_by TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS idx_agent_keys_agent ON agent_keys (agent_id);
 
     CREATE TABLE IF NOT EXISTS operators (
         username TEXT PRIMARY KEY,
@@ -874,6 +903,73 @@ class Store:
                              token_hash=row["token_hash"], token_version=row["token_version"],
                              created_at=row["created_at"], active=bool(row["active"]))
 
+    # -- agent signing keys ------------------------------------------------
+    def save_agent_key(self, key: AgentKey) -> None:
+        with self._write_lock:
+            self._db.execute(
+                "INSERT INTO agent_keys (key_id, agent_id, public_key, fingerprint, "
+                "created_at, active, revoked_at, revoked_by, revoked_reason, "
+                "delegated_by) VALUES (?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(key_id) DO UPDATE SET active = excluded.active, "
+                "revoked_at = excluded.revoked_at, revoked_by = excluded.revoked_by, "
+                "revoked_reason = excluded.revoked_reason",
+                (key.key_id, key.agent_id, key.public_key, key.fingerprint,
+                 key.created_at or time.time(), int(key.active), key.revoked_at,
+                 key.revoked_by, key.revoked_reason, key.delegated_by))
+            self._commit()
+
+    def agent_key(self, key_id: str) -> Optional[AgentKey]:
+        row = self._db.execute("SELECT * FROM agent_keys WHERE key_id = ?",
+                               (key_id,)).fetchone()
+        return self._row_to_agent_key(row) if row else None
+
+    def agent_keys(self, agent_id: Optional[str] = None) -> list[AgentKey]:
+        if agent_id:
+            cur = self._db.execute(
+                "SELECT * FROM agent_keys WHERE agent_id = ? ORDER BY created_at",
+                (agent_id,))
+        else:
+            cur = self._db.execute(
+                "SELECT * FROM agent_keys ORDER BY agent_id, created_at")
+        return [self._row_to_agent_key(r) for r in cur.fetchall()]
+
+    def set_agent_keys_active(self, agent_id: str, active: bool, *, by: str = "",
+                              reason: str = "", at: Optional[float] = None
+                              ) -> list[AgentKey]:
+        """Flip every key an agent holds. Deactivation records who and why;
+        reactivation (restore after an operational revoke) only touches keys
+        that were deactivated for that reason, so an individually retired key
+        stays retired."""
+        at = at or time.time()
+        with self._write_lock:
+            if active:
+                keys = [k for k in self.agent_keys(agent_id)
+                        if not k.active and k.revoked_reason == "agent-revoked"]
+                for k in keys:
+                    k.active = True
+                    k.revoked_at = None
+                    k.revoked_by = ""
+                    k.revoked_reason = ""
+                    self.save_agent_key(k)
+            else:
+                keys = [k for k in self.agent_keys(agent_id) if k.active]
+                for k in keys:
+                    k.active = False
+                    k.revoked_at = at
+                    k.revoked_by = by
+                    k.revoked_reason = reason or "agent-revoked"
+                    self.save_agent_key(k)
+            return keys
+
+    @staticmethod
+    def _row_to_agent_key(row) -> AgentKey:
+        return AgentKey(key_id=row["key_id"], agent_id=row["agent_id"],
+                        public_key=row["public_key"], fingerprint=row["fingerprint"],
+                        created_at=row["created_at"], active=bool(row["active"]),
+                        revoked_at=row["revoked_at"], revoked_by=row["revoked_by"],
+                        revoked_reason=row["revoked_reason"],
+                        delegated_by=row["delegated_by"])
+
     # -- operators / sessions ---------------------------------------------
     def save_operator(self, op: Operator) -> None:
         with self._write_lock:
@@ -1036,6 +1132,12 @@ class Store:
     def holds_history(self, limit: int = 100) -> list[Hold]:
         return [Hold.model_validate_json(r["hold_json"]) for r in self._db.execute(
             "SELECT hold_json FROM holds ORDER BY seq DESC LIMIT ?", (limit,)).fetchall()]
+
+    def all_holds(self) -> list[Hold]:
+        """Every hold ever, any status. The HITL-health section of the fleet
+        report reads the whole queue history, not just what is open."""
+        return [Hold.model_validate_json(r["hold_json"]) for r in self._db.execute(
+            "SELECT hold_json FROM holds ORDER BY seq ASC").fetchall()]
 
     # -- operator intervention tickets -------------------------------------
     def save_ticket(self, ticket: InterventionTicket) -> None:

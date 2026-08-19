@@ -81,12 +81,123 @@ try {
   });
 } catch { /* older browsers: the toggle button still works */ }
 
+// --------------------------------------------------------------------- nav
+// The console outgrew one scroll. Each tab is a sibling panel in <main> and
+// only the current one is in the DOM flow, so a hidden panel costs nothing and
+// its JS-rendered contents stay live for the moment it is shown.
+const VIEWS = {
+  overview: "live traffic, counts, approvals, and what the database is writing",
+  fleet:    "who is acting, under whose key, and whether they are worth running",
+  audit:    "every event, hash-chained, filterable, exportable",
+  reports:  "leading indicators computed from the chain at the moment you ask",
+  settings: "caps, per-agent policy, console preferences, session authority",
+};
+const VIEW_KEY = "aegis-view";
+const navTabs = () => document.querySelectorAll(".nav-tab");
+
+function setView(name, persist) {
+  if (!VIEWS[name]) name = "overview";
+  for (const panel of document.querySelectorAll("[data-view]")) {
+    panel.classList.toggle("hidden", panel.dataset.view !== name);
+  }
+  for (const tab of navTabs()) {
+    if (tab.dataset.nav === name) tab.setAttribute("aria-current", "page");
+    else tab.removeAttribute("aria-current");
+  }
+  if (location.hash.slice(1) !== name) history.replaceState(null, "", "#" + name);
+  if (persist) { try { localStorage.setItem(VIEW_KEY, name); } catch { /* private mode */ } }
+  // Chart.js measures its canvas when it draws, and a canvas inside a
+  // display:none panel measures zero. It has to be told the moment it is
+  // visible, or the fleet tab opens on a chart one pixel tall.
+  if (name === "fleet" && spendChart) spendChart.resize();
+  scrollTo(0, 0);
+}
+for (const tab of navTabs()) tab.onclick = () => setView(tab.dataset.nav, true);
+addEventListener("hashchange", () => setView(location.hash.slice(1), false));
+
+// ------------------------------------------------------------- preferences
+// Browser-local and deliberately powerless: none of this reaches a decision,
+// so none of it is written to the chain.
+const POLL_KEY = "aegis-poll";
+const LANDING_KEY = "aegis-remember-view";
+let pollMs = 1000;
+let pollTimer = null;
+
+function startPolling() {
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = pollMs ? setInterval(() => { if (session) refresh(); }, pollMs) : null;
+}
+function markThemeButtons() {
+  let saved = null;
+  try { saved = localStorage.getItem(THEME_KEY); } catch { /* private mode */ }
+  for (const b of document.querySelectorAll(".themeSet")) {
+    b.classList.toggle("pref-on", b.dataset.themeSet === (saved || "system"));
+  }
+}
+function initPrefs() {
+  for (const b of document.querySelectorAll(".themeSet")) {
+    b.onclick = () => {
+      const choice = b.dataset.themeSet;
+      if (choice === "system") {
+        try { localStorage.removeItem(THEME_KEY); } catch { /* private mode */ }
+        setTheme(matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark", false);
+      } else {
+        setTheme(choice, true);
+      }
+      markThemeButtons();
+    };
+  }
+  markThemeButtons();
+
+  try {
+    const saved = Number(localStorage.getItem(POLL_KEY));
+    if (!Number.isNaN(saved) && localStorage.getItem(POLL_KEY) !== null) pollMs = saved;
+  } catch { /* private mode */ }
+  $("prefPoll").value = String(pollMs);
+  $("prefPoll").onchange = () => {
+    pollMs = Number($("prefPoll").value);
+    try { localStorage.setItem(POLL_KEY, String(pollMs)); } catch { /* private mode */ }
+    startPolling();
+  };
+
+  let remember = false;
+  try { remember = localStorage.getItem(LANDING_KEY) === "1"; } catch { /* private mode */ }
+  $("prefLanding").checked = remember;
+  $("prefLanding").onchange = () => {
+    try { localStorage.setItem(LANDING_KEY, $("prefLanding").checked ? "1" : "0"); }
+    catch { /* private mode */ }
+  };
+
+  // Hash wins (a linked view is an explicit request), then the remembered one.
+  let start = location.hash.slice(1);
+  if (!VIEWS[start] && remember) {
+    try { start = localStorage.getItem(VIEW_KEY) || "overview"; } catch { start = "overview"; }
+  }
+  setView(start, false);
+}
+
+// The authority this operator actually holds. Every control in the console is
+// gated on it client-side for clarity and server-side for real.
+function renderSessionCard() {
+  if (!session) return;
+  $("setName").textContent = session.display_name;
+  $("setRole").textContent = session.role.replace(/_/g, " ");
+  const host = $("setPerms");
+  clear(host);
+  for (const permission of session.permissions) {
+    const chip = el("span", "mono text-[12px] px-2 py-1 rounded-md", permission);
+    chip.style.background = "var(--card-2)";
+    chip.style.color = "var(--ink-2)";
+    host.appendChild(chip);
+  }
+}
+
 // ------------------------------------------------------------------ sign in
 async function initLogin() {
   const personas = await (await fetch("/auth/personas")).json();
-  const users = [["ops", "Fleet operator"], ["risk", "Risk and controls officer"],
-                 ["approver", "Finance approver"], ["owner", "Agent owner"],
-                 ["auditor", "Auditor"], ["admin", "Break-glass admin"]];
+  const users = [["ops", "Fleet Operator"], ["risk", "Risk and Controls Officer"],
+                 ["approver", "Finance Approver"], ["owner", "Agent Owner"],
+                 ["auditor", "Auditor"], ["admin", "Break-Glass Admin"]];
   const select = $("loginUser");
   clear(select);
   for (const [value, label] of users) {
@@ -115,7 +226,7 @@ $("loginForm").onsubmit = async (event) => {
     $("loginOverlay").classList.add("hidden");
     $("loginPass").value = "";
     $("whoName").textContent = session.display_name;
-    $("whoRole").textContent = session.role.replace(/_/g, " ");
+    renderSessionCard();
     applyRoleGates();
     connectWS();
     await refresh();
@@ -124,10 +235,12 @@ $("loginForm").onsubmit = async (event) => {
     showLogin("Could not reach the gateway.");
   }
 };
-$("logoutBtn").onclick = async () => {
+async function signOut() {
   try { await api("/auth/logout", { method: "POST" }); } catch { /* already gone */ }
   location.reload();
-};
+}
+$("logoutBtn").onclick = signOut;
+$("setSignOut").onclick = signOut;
 
 // The default password for each demo persona, so the stage does not need notes.
 const DEMO_PASSWORDS = { ops: "ops123", risk: "risk123", approver: "approve123",
@@ -158,12 +271,12 @@ function feedRow(d) {
   const row = el("div", `feed-row o-${d.outcome} pl-3 py-1.5 flex items-center gap-2.5`);
   row.tabIndex = 0;
   row.appendChild(badge(d.outcome));
-  row.appendChild(el("span", "text-zinc-300 w-40 truncate", d.agent_id));
-  row.appendChild(el("span", "text-zinc-400 w-32 truncate mono text-[13px]", d.action));
-  row.appendChild(el("span", "text-zinc-300 w-24 text-right mono text-[13px]",
+  row.appendChild(el("span", "text-slate-300 w-40 truncate", d.agent_id));
+  row.appendChild(el("span", "text-slate-400 w-32 truncate mono text-[13px]", d.action));
+  row.appendChild(el("span", "text-slate-300 w-24 text-right mono text-[13px]",
                      d.amount ? money(d.amount_usd || d.amount) : "-"));
-  row.appendChild(el("span", "text-zinc-500 flex-1 truncate", d.reason));
-  row.appendChild(el("span", "text-zinc-600 mono text-xs",
+  row.appendChild(el("span", "text-slate-500 flex-1 truncate", d.reason));
+  row.appendChild(el("span", "text-slate-600 mono text-xs",
                      `r${d.risk_score} · ${Number(d.latency_ms).toFixed(2)}ms`));
   if (d.seq) feedCache.set(d.seq, d);
   const open = () => openDrawer(d);
@@ -537,7 +650,7 @@ function connectWS() {
   };
 }
 function setLive(on) {
-  $("liveDot").firstElementChild.className = `w-2 h-2 rounded-full ${on ? "bg-emerald-400" : "bg-zinc-500"}`;
+  $("liveDot").firstElementChild.className = `w-2 h-2 rounded-full ${on ? "bg-emerald-400" : "bg-slate-500"}`;
   $("liveTxt").textContent = on ? "live" : "reconnecting";
 }
 
@@ -587,9 +700,11 @@ async function refresh() {
   renderAgents(s.agents);
   renderEconomics(s.economics, s.economic_flags);
   renderPending(s.pending, s.server_time);
+  renderNotifBell(s.pending);
   renderIncidents(s.incidents);
   renderAccounts(s.accounts);
   renderChart(s.agents);
+  loadRegistry();
 
   if (document.activeElement.id !== "cfgFleet") $("cfgFleet").value = s.config.fleet_daily_cap;
   if (document.activeElement.id !== "cfgRisk") $("cfgRisk").value = s.config.risk_threshold;
@@ -606,8 +721,8 @@ function renderAgents(agents) {
   for (const a of agents) {
     const cap = a.caps.daily || 0;
     const pct = cap ? Math.min(100, (a.daily_spent / cap) * 100) : 0;
-    const barColor = pct > 90 ? "bg-red-500" : pct > 70 ? "bg-amber-500" : "bg-[#8b93a1]";
-    const card = el("div", "agent-card border border-[#232935] bg-[#171c25] rounded-xl p-4 "
+    const barColor = pct > 90 ? "bg-red-500" : pct > 70 ? "bg-amber-500" : "bg-[#7d8ba3]";
+    const card = el("div", "agent-card border border-[var(--line)] bg-[var(--card-2)] rounded-xl p-4 "
                     + (a.revoked ? "opacity-60" : ""));
     // The card is the way into the dossier. It is a button in every respect
     // except the tag, so it gets the role and the keyboard handling too.
@@ -623,7 +738,7 @@ function renderAgents(agents) {
       if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openAgentDrawer(a.agent_id); }
     };
 
-    const head = el("div", "flex items-center justify-between");
+    const head = el("div", "flex items-center justify-between mb-2.5");
     const title = el("div", "font-semibold text-[15px]", a.name);
     if (a.revoked) {
       const tag = el("span", "text-[11px] px-1.5 py-0.5 rounded bg-red-900 text-red-300 ml-1.5", "REVOKED");
@@ -654,24 +769,20 @@ function renderAgents(agents) {
     head.appendChild(button);
     card.appendChild(head);
 
-    const actions = el("div", "text-xs text-zinc-500 mt-1 mb-2",
-      a.actions.join(", ") + (a.sod_conflicts.length ? ` · SoD blocked: ${a.sod_conflicts.join(", ")}` : ""));
-    card.appendChild(actions);
-
     if (a.revoked && a.revoke_reason) {
       card.appendChild(el("div", "text-xs text-red-400 mb-2", a.revoke_reason));
     }
 
     if (cap) {
-      const track = el("div", "w-full h-1.5 bg-[#232935] rounded");
+      const track = el("div", "w-full h-1.5 bg-[var(--line)] rounded");
       const fill = el("div", `h-1.5 ${barColor} rounded`);
       fill.style.width = pct + "%";
       track.appendChild(fill);
       card.appendChild(track);
-      card.appendChild(el("div", "text-xs text-zinc-500 mt-1.5 mono",
+      card.appendChild(el("div", "text-xs text-slate-500 mt-1.5 mono",
                           `${money(a.daily_spent)} / ${money(cap)} daily`));
     } else {
-      card.appendChild(el("div", "text-xs text-zinc-600 mt-1.5", "no spend cap (utility agent)"));
+      card.appendChild(el("div", "text-xs text-slate-600 mt-1.5", "no spend cap (utility agent)"));
     }
 
     const mccCaps = a.caps.per_mcc || {};
@@ -680,11 +791,66 @@ function renderAgents(agents) {
       const line = mccNames
         .map((m) => `${m} ${money(a.mcc_spent?.[m] || 0)}/${money(mccCaps[m])}`)
         .join(" · ");
-      card.appendChild(el("div", "text-xs text-zinc-600 mt-1.5 mono", line));
+      card.appendChild(el("div", "text-xs text-slate-600 mt-1.5 mono", line));
     }
     host.appendChild(card);
   }
+
+  // Break-glass only: registering an agent mints a live credential, so the
+  // button is gated by role, not just the shared agent.register permission
+  // that agent owners also hold for proposing policy.
+  const isAdmin = session && session.role === "admin";
+  const addCard = el("button",
+    "agent-card border border-[var(--line)] bg-[var(--card)] hover:bg-[var(--card-2)] "
+    + "rounded-xl p-4 flex flex-col items-center justify-center gap-1.5 min-h-[128px]");
+  addCard.type = "button";
+  addCard.disabled = !isAdmin;
+  if (!isAdmin) addCard.title = "Only the break-glass admin can register an agent";
+  const plus = el("div", "text-2xl font-bold text-emerald-600", "+");
+  const label = el("div", "text-sm font-semibold text-emerald-600", "Add agent");
+  addCard.appendChild(plus);
+  addCard.appendChild(label);
+  addCard.onclick = openAddAgentModal;
+  host.appendChild(addCard);
 }
+
+function openAddAgentModal() {
+  const modal = $("addAgentModal");
+  $("addAgentId").value = "";
+  $("addAgentName").value = "";
+  $("addAgentOwner").value = "";
+  $("addAgentError").classList.add("hidden");
+  $("addAgentForm").classList.remove("hidden");
+  $("addAgentResult").classList.add("hidden");
+  modal.classList.remove("hidden");
+  $("addAgentId").focus();
+}
+$("addAgentCancel").onclick = () => $("addAgentModal").classList.add("hidden");
+$("addAgentDone").onclick = () => { $("addAgentModal").classList.add("hidden"); refresh(); };
+$("addAgentSubmit").onclick = async () => {
+  const agent_id = $("addAgentId").value.trim();
+  const name = $("addAgentName").value.trim();
+  const owner = $("addAgentOwner").value.trim();
+  const errEl = $("addAgentError");
+  if (!agent_id) {
+    errEl.textContent = "Agent ID is required.";
+    errEl.classList.remove("hidden");
+    $("addAgentId").focus();
+    return;
+  }
+  try {
+    const r = await api("/admin/agents/register", {
+      method: "POST", body: JSON.stringify({ agent_id, name, owner }),
+    });
+    $("addAgentToken").value = r.token;
+    $("addAgentPrivateKey").value = r.signing_key.private_key;
+    $("addAgentForm").classList.add("hidden");
+    $("addAgentResult").classList.remove("hidden");
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.classList.remove("hidden");
+  }
+};
 
 function renderEconomics(totals, flags) {
   const host = $("econTotals");
@@ -736,11 +902,39 @@ function renderEconomics(totals, flags) {
   }
 }
 
+// Plain-English labels so an operator reads a request, not a code path. Keys
+// are the action strings agents actually submit through the gateway.
+const ACTION_NOUNS = {
+  "credit.goodwill": "goodwill credit", "credit.provisional": "provisional credit",
+  "credit.decision": "credit decision", "payment.send": "payment",
+  "card.issue": "card issuance", "card.activate": "card activation",
+  "autopay.enroll": "autopay enrollment", "dispute.file": "dispute filing",
+  "downstream.provision": "provisioning step", "identity.verify": "identity verification",
+  "fraud.screen": "fraud screen", "bureau.pull": "credit bureau pull",
+  "account.update": "account update",
+};
+const FACTOR_PHRASES = {
+  amount_ratio: "near the agent's per-transaction limit",
+  large_transfer: "an unusually large transfer",
+  novel_counterparty: "a first-time payee",
+  velocity_pressure: "elevated activity from this agent right now",
+  high_risk_mcc: "a high-risk category",
+  off_hours: "outside normal business hours",
+};
+function actionNoun(action) { return ACTION_NOUNS[action] || action.replace(/[._]/g, " "); }
+function agentLabel(agentId) {
+  return agentId.split("-").map((w) => w[0].toUpperCase() + w.slice(1)).join(" ");
+}
+function countdown(seconds) {
+  const m = Math.floor(seconds / 60), s = seconds % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
 function renderPending(pending, serverTime) {
   const host = $("pending");
   clear(host);
   if (!pending.length) {
-    const empty = el("div", "text-sm", "Nothing awaiting approval. Held actions appear here with the reason they were held.");
+    const empty = el("div", "text-sm", "No approvals pending.");
     empty.style.color = "var(--ink-3)";
     host.appendChild(empty);
     return;
@@ -751,20 +945,38 @@ function renderPending(pending, serverTime) {
     const card = el("div",
       `border rounded-lg p-3 flex items-center justify-between gap-3 ${escalated ? "border-red-800/60 bg-red-950/20" : "border-amber-800/50 bg-amber-950/20"}`);
 
-    const left = el("div", "text-sm");
-    left.appendChild(el("span", "badge-HOLD px-1.5 py-0.5 rounded text-xs font-bold", `risk ${p.risk}`));
-    if (escalated) left.appendChild(el("span", "ml-2 text-xs font-bold text-red-400", "ESCALATED"));
-    left.appendChild(el("span", "mono ml-2 text-[13px]", r.agent_id));
-    left.appendChild(el("span", "text-zinc-400", ` · ${r.action} · `));
-    left.appendChild(el("span", "mono text-[13px]", money(r.amount)));
-    left.appendChild(el("span", "text-zinc-400", ` to ${r.counterparty || "-"}`));
+    const left = el("div", "text-sm flex-1 min-w-0");
+
+    const badges = el("div", "flex items-center gap-2 mb-1.5");
+    badges.appendChild(el("span", "badge-HOLD px-1.5 py-0.5 rounded text-xs font-bold", `Risk Score - ${p.risk}`));
+    if (escalated) badges.appendChild(el("span", "text-xs font-bold text-red-400", "Escalated"));
+    left.appendChild(badges);
+
+    const headlineText = r.counterparty
+      ? `${agentLabel(r.agent_id)} wants to send ${money(r.amount)} (${actionNoun(r.action)}) to ${r.counterparty}`
+      : `${agentLabel(r.agent_id)} wants to run a ${actionNoun(r.action)} for ${money(r.amount)}`;
+    left.appendChild(el("div", "font-semibold", headlineText));
+
+    const phrases = (p.factors || []).map((f) => FACTOR_PHRASES[f.name] || f.name.replace(/_/g, " "));
+    const reasonHead = el("div", "text-xs mt-1", phrases.length ? "Flagged because:" : "Flagged for review.");
+    reasonHead.style.color = "var(--ink-2)";
+    left.appendChild(reasonHead);
+    if (phrases.length) {
+      const list = el("ul", "text-xs mt-0.5 ml-4");
+      list.style.color = "var(--ink-2)";
+      list.style.listStyleType = "disc";
+      for (const phrase of phrases) list.appendChild(el("li", "", phrase));
+      left.appendChild(list);
+    }
+
     const remaining = Math.max(0, Math.round(p.expires_at - (serverTime || Date.now() / 1000)));
-    const why = (p.factors || []).map((f) => f.name).join(", ");
-    left.appendChild(el("div", "text-xs text-zinc-500 mt-1",
-                        `${why || "no risk factors"} · auto-denies in ${remaining}s`));
+    const footer = el("div", "text-xs mt-1", `Auto-denies in ${countdown(remaining)} unless reviewed`);
+    footer.style.color = "var(--ink-3)";
+    left.appendChild(footer);
+
     card.appendChild(left);
 
-    const buttons = el("div", "flex gap-2");
+    const buttons = el("div", "flex flex-col gap-2 shrink-0");
     const approve = el("button", "btn text-xs font-semibold px-2.5 py-1.5 rounded-md text-white bg-emerald-700 hover:bg-emerald-600", "Approve");
     const reject = el("button", "btn text-xs font-semibold px-2.5 py-1.5 rounded-md text-white bg-red-800 hover:bg-red-700", "Reject");
     approve.disabled = reject.disabled = !can("approval.decide");
@@ -778,9 +990,48 @@ function renderPending(pending, serverTime) {
   }
 }
 
+// The bell is the only signal an operator standing on Fleet/Audit/Reports/
+// Settings gets that something is waiting on Overview — everything else about
+// a hold (risk, reason, countdown) is already owned by the pending card itself.
+function renderNotifBell(pending) {
+  $("notifDot").classList.toggle("hidden", !pending.length);
+  const list = $("notifList");
+  clear(list);
+  if (!pending.length) {
+    const empty = el("div", "text-xs", "Nothing waiting on you.");
+    empty.style.color = "var(--ink-3)";
+    list.appendChild(empty);
+    return;
+  }
+  for (const p of pending) {
+    const r = p.req;
+    const row = el("button", "w-full text-left text-xs px-2 py-1.5 rounded hover:opacity-80 flex items-center justify-between gap-2");
+    row.style.color = "var(--ink)";
+    const label = el("span", "truncate", `${agentLabel(r.agent_id)} — ${money(r.amount)} to ${r.counterparty || "-"}`);
+    const risk = el("span", "badge-HOLD px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0", `${p.risk}`);
+    row.appendChild(label);
+    row.appendChild(risk);
+    row.onclick = () => { $("notifPanel").classList.add("hidden"); setView("overview", true); $("pending").scrollIntoView({ behavior: "smooth", block: "center" }); };
+    list.appendChild(row);
+  }
+}
+
+$("notifBell").onclick = (e) => {
+  e.stopPropagation();
+  $("notifPanel").classList.toggle("hidden");
+};
+$("notifPanel").onclick = (e) => e.stopPropagation();
+document.addEventListener("click", () => $("notifPanel").classList.add("hidden"));
+
 function renderIncidents(incidents) {
   const section = $("incidentSection");
   section.classList.toggle("hidden", !incidents.length);
+  // Incidents live on Overview, so the tab has to carry the count for an
+  // operator who is standing on another one. Colorless: it is a fact, not an
+  // outcome, and the incident panel itself owns the decision palette.
+  const navBadge = $("navIncidents");
+  navBadge.textContent = String(incidents.length);
+  navBadge.classList.toggle("hidden", !incidents.length);
   const host = $("incidents");
   clear(host);
   for (const inc of incidents) {
@@ -788,9 +1039,9 @@ function renderIncidents(incidents) {
     const left = el("div");
     left.appendChild(el("div", "font-semibold text-sm",
                         `#${inc.id} ${inc.kind.replace(/_/g, " ")} · ${inc.agent_id}`));
-    left.appendChild(el("div", "text-xs text-zinc-400 mt-0.5",
+    left.appendChild(el("div", "text-xs text-slate-400 mt-0.5",
                         inc.detail + (inc.auto_quarantined ? " · agent auto-quarantined" : "")));
-    left.appendChild(el("div", "text-xs mono text-zinc-600 mt-0.5", clock(inc.opened_at)));
+    left.appendChild(el("div", "text-xs mono text-slate-600 mt-0.5", clock(inc.opened_at)));
     card.appendChild(left);
     const buttons = el("div", "flex gap-2");
     for (const [label, path] of [["Acknowledge", "acknowledge"], ["Close", "close"]]) {
@@ -812,7 +1063,7 @@ function renderAccounts(accounts) {
   const external = accounts.filter((a) => a.kind !== "internal").slice(0, 6);
   for (const a of internal.concat(external)) {
     const row = el("div", "flex items-center justify-between");
-    const name = el("span", a.kind === "internal" ? "text-zinc-300" : "text-zinc-500", a.name);
+    const name = el("span", a.kind === "internal" ? "text-slate-300" : "text-slate-500", a.name);
     row.appendChild(name);
     const amount = el("span", "mono text-[13px] px-1", money(a.balance));
     // The rows are rebuilt every poll, so "changed" is tracked across renders.
@@ -829,13 +1080,313 @@ function renderAccounts(accounts) {
   }
 }
 
+// ------------------------------------------------------------------ report
+// The fleet report answers "what is about to happen": near-misses, decayed
+// grants, drift, never-bound controls, HITL health, concentration. Generated
+// on demand (the demo beat is watching it compute from whatever just ran),
+// never on the poll. Findings are colorless per DESIGN.md: a leading
+// indicator is not a decision outcome, so it gets weight, not color. The
+// outcome badges inside near-miss rows are decision outcomes and keep theirs.
+let lastReport = null;
+
+function repSection(title, note) {
+  const wrap = el("div");
+  wrap.appendChild(el("h3", "card-title", title));
+  if (note) {
+    const sub = el("div", "text-xs mt-1 leading-relaxed", note);
+    sub.style.color = "var(--ink-3)";
+    wrap.appendChild(sub);
+  }
+  return wrap;
+}
+function seqLink(seq) {
+  const b = el("button", "mono text-xs underline decoration-dotted hover:opacity-70",
+               `seq ${seq}`);
+  b.style.color = "var(--ink-2)";
+  b.onclick = async () => {
+    try { openDrawer(await api(`/v1/decision/${seq}`)); } catch { /* pruned */ }
+  };
+  return b;
+}
+function repRow() {
+  const line = el("div", "flex flex-wrap items-baseline gap-3 text-sm py-1.5 border-b");
+  line.style.borderColor = "var(--line)";
+  return line;
+}
+
+function renderReport(r) {
+  lastReport = r;
+  $("reportDownloadBtn").disabled = false;
+  const host = $("reportBody");
+  clear(host);
+  $("reportEmpty").classList.add("hidden");
+
+  const head = el("div", "text-xs mono", `generated ${clock(r.generated_at)} · `
+    + `${r.chain.decisions} decisions · seq ${r.chain.first_seq ?? "-"} to `
+    + `${r.chain.last_seq ?? "-"} · chain head ${String(r.chain.head).slice(0, 12)}...`);
+  head.style.color = "var(--ink-3)";
+  host.appendChild(head);
+
+  // ---- 1. Near-misses
+  const nm = r.near_misses;
+  const nmSec = repSection("Near-misses", nm.note);
+  for (const i of nm.items) {
+    const row = repRow();
+    row.appendChild(badge(i.outcome));
+    row.appendChild(el("span", "w-36 truncate", i.agent_id));
+    row.appendChild(el("span", "mono text-[13px] w-32 truncate", i.action));
+    row.appendChild(el("span", "mono text-[13px] w-20 text-right", money(i.amount_usd)));
+    const pct = el("span", "mono text-[13px] font-bold w-24 text-right",
+                   `${(i.utilization * 100).toFixed(1)}%`);
+    row.appendChild(pct);
+    row.appendChild(el("span", "mono text-xs flex-1 truncate",
+                       `of ${i.control} (${i.detail})`));
+    row.lastChild.style.color = "var(--ink-3)";
+    row.appendChild(seqLink(i.seq));
+    nmSec.appendChild(row);
+  }
+  host.appendChild(nmSec);
+
+  // ---- 2. Permission decay
+  const pd = r.permission_decay;
+  const pdSec = repSection("Permission decay", pd.note);
+  for (const i of pd.items) {
+    const row = repRow();
+    row.appendChild(el("span", "mono text-[13px] w-64 truncate", i.grant_id));
+    row.appendChild(el("span", "text-xs flex-1",
+      `zero attempts · unused for ${Math.max(1, Math.round(i.unused_for_seconds / 3600))}h of observed history`));
+    row.lastChild.style.color = "var(--ink-2)";
+    const tag = el("span", "text-xs font-semibold", "never used");
+    tag.style.color = "var(--ink)";
+    row.appendChild(tag);
+    pdSec.appendChild(row);
+  }
+  host.appendChild(pdSec);
+
+  // ---- 3. Behavioural drift
+  const bd = r.behavioural_drift;
+  const bdSec = repSection("Behavioural drift", bd.note);
+  for (const i of bd.items.filter((x) => x.flagged)) {
+    const row = repRow();
+    row.appendChild(el("span", "w-36 truncate font-semibold", i.agent_id));
+    row.appendChild(el("span", "mono text-xs flex-1",
+      `action mix shift ${(i.action_mix_shift * 100).toFixed(0)}% · mean amount `
+      + `${money(i.mean_amount_baseline_usd)} to ${money(i.mean_amount_recent_usd)}`
+      + (i.novel_counterparties.length
+         ? ` · new counterparties: ${i.novel_counterparties.join(", ")}` : "")));
+    row.lastChild.style.color = "var(--ink-2)";
+    row.appendChild(seqLink(i.recent_seqs[0]));
+    bdSec.appendChild(row);
+  }
+  const steady = bd.items.filter((x) => !x.flagged).length;
+  if (steady || bd.insufficient_history.length) {
+    const foot = el("div", "text-xs mt-2",
+      `${steady} agent${steady === 1 ? "" : "s"} within thresholds`
+      + (bd.insufficient_history.length
+         ? ` · ${bd.insufficient_history.length} with too little history to compare`
+         : ""));
+    foot.style.color = "var(--ink-3)";
+    bdSec.appendChild(foot);
+  }
+  host.appendChild(bdSec);
+
+  // ---- 4. Control saturation
+  const cs = r.control_saturation;
+  const csSec = repSection("Control saturation", cs.note);
+  for (const i of cs.items) {
+    const row = repRow();
+    row.appendChild(el("span", "mono text-[13px] w-52 truncate", i.control));
+    row.appendChild(el("span", "mono text-[13px] w-28 text-right",
+                       `${i.binding_denials} denial${i.binding_denials === 1 ? "" : "s"}`));
+    const reading = el("span", "text-xs flex-1 truncate", i.reading);
+    reading.style.color = "var(--ink-3)";
+    reading.title = `defined by: ${i.defined_by.join(", ")}`;
+    row.appendChild(reading);
+    if (i.seqs.length) row.appendChild(seqLink(i.seqs[i.seqs.length - 1]));
+    csSec.appendChild(row);
+  }
+  host.appendChild(csSec);
+
+  // ---- 5. HITL health
+  const hh = r.hitl_health;
+  const hhSec = repSection("HITL health", hh.note);
+  const grid = el("div", "grid grid-cols-2 sm:grid-cols-5 gap-4 mt-3");
+  const stat = (label, value) => {
+    const cell = el("div");
+    cell.appendChild(el("div", "mono text-xl font-semibold", value));
+    const cap = el("div", "text-xs mt-0.5", label);
+    cap.style.color = "var(--ink-3)";
+    cell.appendChild(cap);
+    return cell;
+  };
+  grid.appendChild(stat("holds", hh.hold_volume));
+  grid.appendChild(stat("open now", hh.open));
+  grid.appendChild(stat("median decision",
+    hh.median_time_to_decision_s === null ? "-" : `${hh.median_time_to_decision_s}s`));
+  grid.appendChild(stat("expired as deny",
+    hh.expiry_as_deny_rate === null ? "-" : `${(hh.expiry_as_deny_rate * 100).toFixed(0)}%`));
+  grid.appendChild(stat("operator override",
+    hh.operator_override_rate === null ? "-" : `${(hh.operator_override_rate * 100).toFixed(0)}%`));
+  hhSec.appendChild(grid);
+  host.appendChild(hhSec);
+
+  // ---- 6. Concentration
+  const cc = r.concentration;
+  const ccSec = repSection("Concentration", cc.note);
+  for (const i of cc.items.slice(0, 5)) {
+    const row = repRow();
+    row.appendChild(el("span", "w-36 truncate font-semibold", i.agent_id));
+    row.appendChild(el("span", "mono text-[13px] w-40 text-right",
+                       `${i.in_flight_stalled} in flight stalled`));
+    row.appendChild(el("span", "mono text-xs w-44 text-right",
+                       `${i.stages_owned} owned · ${i.stages_stalled_downstream} downstream`));
+    const who = el("span", "text-xs flex-1 truncate",
+      i.journeys.map((j) => j.applicant).join(", ") || "-");
+    who.style.color = "var(--ink-3)";
+    row.appendChild(who);
+    ccSec.appendChild(row);
+  }
+  host.appendChild(ccSec);
+
+  // ---- 7. The evidence map: a jurisdiction selector over the same run.
+  // Wording rule, hard: statuses say Evidenced / Partially evidenced /
+  // Not covered, never anything stronger. Statuses are not decision
+  // outcomes, so they get weight, not color; NOT COVERED is the row that
+  // makes the map credible and renders the heaviest.
+  if (r.evidence_map) host.appendChild(buildEvidencePanel(r.evidence_map));
+
+  const caveats = el("div", "text-xs leading-relaxed",
+    (r.caveats || []).join(" "));
+  caveats.style.color = "var(--ink-3)";
+  host.appendChild(caveats);
+}
+
+function buildEvidencePanel(em) {
+  const wrap = el("div");
+  const head = el("div", "flex flex-wrap items-baseline justify-between gap-3");
+  head.appendChild(el("h3", "card-title", "Evidence map"));
+  const select = el("select", "field px-3 py-2 text-sm");
+  for (const j of em.jurisdictions) {
+    const option = el("option", null, j.name);
+    option.value = j.code;
+    select.appendChild(option);
+  }
+  select.value = "IN";
+  head.appendChild(select);
+  wrap.appendChild(head);
+  const posture = el("p", "text-xs mt-1 leading-relaxed", em.posture);
+  posture.style.color = "var(--ink-3)";
+  wrap.appendChild(posture);
+  const body = el("div", "mt-3");
+  wrap.appendChild(body);
+
+  const render = (code) => {
+    clear(body);
+    const j = em.jurisdictions.find((x) => x.code === code);
+    if (!j) return;
+    const inst = el("div", "text-sm");
+    inst.appendChild(el("span", "font-semibold", j.instrument));
+    const status = el("span", "text-xs ml-2", j.status_line);
+    status.style.color = "var(--ink-2)";
+    inst.appendChild(status);
+    body.appendChild(inst);
+    for (const o of j.obligations) {
+      const row = el("div", "py-2.5 border-b");
+      row.style.borderColor = "var(--line)";
+      const top = el("div", "flex items-baseline gap-3");
+      top.appendChild(el("span", "mono text-xs w-10 shrink-0", o.id));
+      top.appendChild(el("span", "text-sm flex-1 leading-snug", o.description));
+      const tag = el("span",
+        "text-xs w-40 text-right shrink-0 "
+        + (o.status === "Not covered" ? "font-bold" :
+           o.status === "Partially evidenced" ? "font-semibold" : ""),
+        o.status.toUpperCase());
+      tag.style.color = o.status === "Evidenced" ? "var(--ink-2)" : "var(--ink)";
+      top.appendChild(tag);
+      row.appendChild(top);
+      if (o.controls.length) {
+        const ctl = el("div", "text-xs mono mt-1 pl-13", o.controls
+          .map((c) => c.label + (c.live ? ` (${c.live})` : "")).join(" · "));
+        ctl.style.color = "var(--ink-3)";
+        ctl.style.paddingLeft = "3.25rem";
+        ctl.title = o.controls.map((c) => `${c.label}: ${c.surface}`).join("\n");
+        row.appendChild(ctl);
+      }
+      if (o.gap) {
+        const gap = el("div", "text-xs mt-1 leading-relaxed", o.gap);
+        gap.style.color = "var(--ink-2)";
+        gap.style.paddingLeft = "3.25rem";
+        row.appendChild(gap);
+      }
+      body.appendChild(row);
+    }
+    const counts = el("div", "text-xs mt-2 mono",
+      em.statuses.map((s) => `${s}: ${j.counts[s]}`).join(" · "));
+    counts.style.color = "var(--ink-3)";
+    body.appendChild(counts);
+  };
+  select.onchange = () => render(select.value);
+  render(select.value);
+  return wrap;
+}
+
+$("reportBtn").onclick = async () => {
+  $("reportBtn").disabled = true;
+  try {
+    renderReport(await api("/admin/reports/fleet"));
+    setError("");
+  } catch (err) { setError(`Could not generate the report: ${err.message}`); }
+  $("reportBtn").disabled = false;
+};
+$("reportDownloadBtn").onclick = () => download("/admin/reports/fleet?format=download");
+
+// ------------------------------------------------------------------ registry
+// Every agent credential is a registered Ed25519 key; revocation is
+// cryptographic and the row shows it. Status is the only thing here that may
+// take semantic color: active stays neutral, revoked reuses the deny
+// treatment the fleet cards already use. Fingerprints truncate like every
+// other hash on this console, full value on hover.
+const dateShort = (t) => new Date((Number(t) || 0) * 1000).toLocaleDateString();
+async function loadRegistry() {
+  let reg;
+  try { reg = await api("/admin/registry"); } catch { return; }
+  const body = $("registryBody");
+  clear(body);
+  $("registryEmpty").classList.toggle("hidden", reg.keys.length > 0);
+  for (const k of reg.keys) {
+    const revoked = k.status === "revoked" || k.agent_revoked;
+    const tr = el("tr", "border-t border-[var(--line)]" + (revoked ? " opacity-60" : ""));
+    tr.appendChild(el("td", "py-1.5 pr-3 text-slate-300", k.agent_id));
+    tr.appendChild(el("td", "pr-3 text-slate-400", k.key_id));
+    const fp = el("td", "pr-3 text-slate-600", `${String(k.fingerprint).slice(0, 12)}...`);
+    fp.title = k.fingerprint;
+    tr.appendChild(fp);
+    tr.appendChild(el("td", "pr-3 text-slate-500", dateShort(k.issued_at)));
+    const status = el("td", "pr-3");
+    if (revoked) {
+      status.appendChild(el("span",
+        "text-[11px] px-1.5 py-0.5 rounded bg-red-900 text-red-300 font-bold", "REVOKED"));
+    } else {
+      status.appendChild(el("span", "text-slate-400", "active"));
+    }
+    tr.appendChild(status);
+    tr.appendChild(el("td", "pr-3 text-slate-400", k.delegated_by || "-"));
+    const scope = el("td", "pr-3 text-slate-500",
+      k.scope.policy_version === null ? "no policy"
+        : `${k.scope.policy_id} v${k.scope.policy_version} · ${k.scope.actions.length} action${k.scope.actions.length === 1 ? "" : "s"}`);
+    scope.title = k.scope.actions.join(", ");
+    tr.appendChild(scope);
+    body.appendChild(tr);
+  }
+}
+
 function chartTheme() {
   // Chart.js colors are plain JS strings, not CSS, so the current theme's
   // custom properties are read fresh on every render rather than baked in once.
   const css = getComputedStyle(document.documentElement);
   const v = (name) => css.getPropertyValue(name).trim();
-  return { track: v("--track"), grid: v("--chart-grid"), tick: v("--chart-tick"),
-           tickX: v("--chart-tick-x"), legend: v("--chart-legend") };
+  return { accent: v("--accent"), track: v("--track"), grid: v("--chart-grid"),
+           tick: v("--chart-tick"), tickX: v("--chart-tick-x"), legend: v("--chart-legend") };
 }
 function renderChart(agents) {
   const spend = agents.filter((a) => a.caps.daily);
@@ -847,7 +1398,7 @@ function renderChart(agents) {
     spendChart = new Chart($("spendChart"), {
       type: "bar",
       data: { labels, datasets: [
-        { label: "spent", data: used, backgroundColor: "#E8590C" },
+        { label: "spent", data: used, backgroundColor: t.accent },
         { label: "daily cap", data: caps, backgroundColor: t.track }] },
       options: { responsive: true, animation: false,
         scales: { y: { ticks: { color: t.tick, font: { family: "IBM Plex Mono" } }, grid: { color: t.grid } },
@@ -857,6 +1408,7 @@ function renderChart(agents) {
   } else {
     spendChart.data.labels = labels;
     spendChart.data.datasets[0].data = used;
+    spendChart.data.datasets[0].backgroundColor = t.accent;
     spendChart.data.datasets[1].data = caps;
     spendChart.data.datasets[1].backgroundColor = t.track;
     spendChart.options.scales.y.ticks.color = t.tick;
@@ -879,21 +1431,21 @@ async function loadAudit() {
   clear(body);
   $("auditEmpty").classList.toggle("hidden", records.length > 0);
   for (const r of records) {
-    const tr = el("tr", "border-t border-[#232935]" + (r.seq === tamperedSeq ? " row-tamper" : ""));
+    const tr = el("tr", "border-t border-[var(--line)]" + (r.seq === tamperedSeq ? " row-tamper" : ""));
     tr.style.cursor = "pointer";
     const cells = [
-      ["py-1.5 pr-3 text-zinc-500", r.seq],
-      ["pr-3 text-zinc-300", `${r.actor_type}:${r.actor_id}`],
-      ["pr-3 text-zinc-500", r.event_type],
-      ["pr-3 text-zinc-400", r.agent_id || "-"],
-      ["pr-3 text-zinc-400", r.action],
-      ["pr-3 text-zinc-300", r.amount ? money(r.amount_usd || r.amount) : "-"],
+      ["py-1.5 pr-3 text-slate-500", r.seq],
+      ["pr-3 text-slate-300", `${r.actor_type}:${r.actor_id}`],
+      ["pr-3 text-slate-500", r.event_type],
+      ["pr-3 text-slate-400", r.agent_id || "-"],
+      ["pr-3 text-slate-400", r.action],
+      ["pr-3 text-slate-300", r.amount ? money(r.amount_usd || r.amount) : "-"],
     ];
     for (const [cls, value] of cells) tr.appendChild(el("td", cls, value));
     const outcomeCell = el("td", "pr-3");
     outcomeCell.appendChild(badge(r.outcome));
     tr.appendChild(outcomeCell);
-    tr.appendChild(el("td", "pr-3 text-zinc-600", `${String(r.hash).slice(0, 12)}...`));
+    tr.appendChild(el("td", "pr-3 text-slate-600", `${String(r.hash).slice(0, 12)}...`));
     tr.onclick = () => openDrawer(feedCache.get(r.seq) || r);
     body.appendChild(tr);
   }
@@ -912,7 +1464,7 @@ $("checkpointBtn").onclick = async () => {
   const cp = await api("/audit/checkpoint", { method: "POST" });
   const node = $("verifyResult");
   clear(node);
-  node.appendChild(el("span", "text-zinc-300",
+  node.appendChild(el("span", "text-slate-300",
     `Chain checkpointed at seq ${cp.seq}, root ${String(cp.root_hash).slice(0, 16)}...`));
 };
 $("tamperBtn").onclick = async () => {
@@ -920,7 +1472,7 @@ $("tamperBtn").onclick = async () => {
   tamperedSeq = r.tampered_seq;
   const node = $("verifyResult");
   clear(node);
-  node.appendChild(el("span", "text-zinc-400",
+  node.appendChild(el("span", "text-slate-400",
     `A stored record was altered by a simulated attacker (seq ${r.tampered_seq}, highlighted below). Click Verify integrity.`));
   loadAudit();
 };
@@ -1007,7 +1559,7 @@ const APPLICANTS = ["Maya Chandra", "Devin Alvarez", "Priya Kapoor",
                     "Sam Whitfield", "Noor Haddad", "Leo Fontaine"];
 $("startAppBtn").onclick = async () => {
   const applicant = APPLICANTS[Math.floor(Math.random() * APPLICANTS.length)];
-  $("demoNote").textContent = `starting application for ${applicant}`;
+  $("demoNote").textContent = `Live application for ${applicant}`;
   try {
     const r = await fetch("/v1/journey/start", {
       method: "POST", headers: { "Content-Type": "application/json" },
@@ -1080,7 +1632,7 @@ function policyFromEditor() {
 function showPolicyResult(text, isError) {
   const node = $("polResult");
   clear(node);
-  node.appendChild(el("div", isError ? "text-red-400" : "text-zinc-300", text));
+  node.appendChild(el("div", isError ? "text-red-400" : "text-slate-300", text));
 }
 $("polSave").onclick = async () => {
   const policy = policyFromEditor();
@@ -1145,6 +1697,7 @@ $("polSimulate").onclick = async () => {
 
 // ------------------------------------------------------------------ boot
 initLogin();
+initPrefs();
 showLogin("");
 $("loginPass").value = DEMO_PASSWORDS.ops;
-setInterval(() => { if (session) refresh(); }, 1000);
+startPolling();

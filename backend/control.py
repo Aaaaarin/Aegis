@@ -71,18 +71,40 @@ class ControlPlane:
         return self._halt_reason
 
     # -- per-agent revocation ---------------------------------------------
-    def revoke(self, agent_id: str, by: str = "operator", reason: str = "") -> None:
+    def revoke(self, agent_id: str, by: str = "operator", reason: str = "") -> list:
+        """Revoke an agent, and with it every signing key it holds. Revocation
+        is cryptographic, not just a flag: the registry marks the keys
+        inactive, the stored reason names each rejected key, and the next
+        signature from any of them is refused. Returns the deactivated keys so
+        the caller's audit record can name them too."""
         at = time.time()
+        keys = []
+        if self.store is not None:
+            try:
+                keys = self.store.set_agent_keys_active(
+                    agent_id, False, by=by, reason="agent-revoked", at=at)
+            except Exception:
+                keys = []          # a keyless agent still revokes instantly
+        if keys:
+            named = ", ".join(f"{k.key_id} ({k.fingerprint[:12]}…)" for k in keys)
+            reason = (reason + "; " if reason else "") + f"signing key {named} rejected"
         with self._lock:
             self._revoked[agent_id] = {"at": at, "by": by, "reason": reason}
         if self.store is not None:
             self.store.add_revocation(agent_id, at, by, reason)
+        return keys
 
     def restore(self, agent_id: str, by: str = "operator") -> None:
         with self._lock:
             self._revoked.pop(agent_id, None)
         if self.store is not None:
             self.store.remove_revocation(agent_id)
+            try:
+                # Only keys the revocation itself deactivated come back; a key
+                # retired on its own stays retired.
+                self.store.set_agent_keys_active(agent_id, True, by=by)
+            except Exception:
+                pass
 
     def is_revoked(self, agent_id: str) -> bool:
         return agent_id in self._revoked

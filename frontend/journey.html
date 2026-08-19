@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Apply for a Card</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 28'%3E%3Cpath d='M12 1 22 5v8c0 7-4.4 11.6-10 13C6.4 24.6 2 20 2 13V5l10-4z' fill='%23E8590C'/%3E%3Cpath d='M8 13.5l3 3 5.5-6' stroke='%230b0d12' stroke-width='2.4' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+  <link rel="icon" href="/logo.png" />
   <!-- Everything is vendored locally. Venue wifi always fails, and a demo that
        loses its stylesheet mid-run is a demo that lost. -->
   <script src="/vendor/tailwind.js"></script>
@@ -15,12 +15,13 @@
        register: on a projector the contrast is also what tells the audience
        which screen they are looking at. This screen does not follow the OS
        theme, because a consumer product does not change identity on a laptop
-       setting. */
+       setting. The palette is the American Express one, matched to the
+       console's light theme, so the two screens are visibly one product. */
     :root {
       color-scheme: light;
-      --bg:#f5f6f8; --card:#ffffff; --card-2:#eef0f3; --line:#e1e4ea;
-      --ink:#14171d; --ink-2:#4b5563; --ink-3:#6b7280;
-      --accent:#E8590C;
+      --bg:#f2f5f9; --card:#ffffff; --card-2:#e8edf4; --line:#dae1ea;
+      --ink:#0f1724; --ink-2:#48566b; --ink-3:#616f85;
+      --accent:#006FCF; --accent-hover:#005AA8;
       --ok:#16a34a; --deny:#dc2626; --hold:#b45309;
     }
     html { font-size:17px; }
@@ -38,10 +39,10 @@
     .field:focus { border-color:var(--accent); }
     .btn { border-radius:8px; transition:background .12s ease, opacity .12s ease; font-weight:600; }
     .btn-accent { background:var(--accent); color:#fff; }
-    .btn-accent:hover { background:#d24f08; }
+    .btn-accent:hover { background:var(--accent-hover); }
     .btn-accent:disabled { opacity:.5; cursor:not-allowed; }
     .btn-quiet { background:var(--card-2); color:var(--ink); border:1px solid var(--line); }
-    .btn-quiet:hover { background:#e4e7ec; }
+    .btn-quiet:hover { background:#dbe3ee; }
 
     /* The one moving thing on the screen is the step that is actually running.
        Motion means work is happening, the same rule the console follows. */
@@ -53,8 +54,12 @@
     .pending .dot { background:var(--line); }
     .pending .step-label { color:var(--ink-3); }
 
+    /* The issued card. Amex Bright Blue into Amex Deep Blue: this is the one
+       object on either screen the customer would recognise from their wallet,
+       so it is the one place the brand is rendered literally rather than as a
+       hue. */
     .credit-card {
-      background:linear-gradient(135deg,#14171d 0%,#2b323d 100%);
+      background:linear-gradient(135deg,#006FCF 0%,#00175A 100%);
       border-radius:14px; color:#fff;
     }
     @keyframes rise { from { opacity:0; transform:translateY(6px); } to { opacity:1; transform:none; } }
@@ -189,7 +194,7 @@
         <div class="card p-6 mt-6">
           <label class="flex items-start gap-3 cursor-pointer">
             <input id="fConsent" type="checkbox"
-                   class="w-4 h-4 mt-0.5 shrink-0 accent-[#E8590C]" />
+                   class="w-4 h-4 mt-0.5 shrink-0 accent-[#006FCF]" />
             <span class="text-sm leading-relaxed" style="color:var(--ink-2)">
               I confirm the information above is accurate, I authorize a review of
               my credit file, and I agree to the Cardmember Agreement and the
@@ -226,7 +231,7 @@
       <div id="cardBlock" class="hidden mt-8 rise">
         <div class="credit-card p-6 max-w-[420px]">
           <div class="flex items-start justify-between">
-            <div class="text-xs uppercase tracking-[0.18em]" style="color:#9aa1ad">Platinum</div>
+            <div class="text-xs uppercase tracking-[0.18em]" style="color:#e8f1fb">Platinum</div>
             <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <path d="M12 2l8 3v6c0 5-3.4 9.4-8 11-4.6-1.6-8-6-8-11V5l8-3z" fill="var(--accent)"/>
             </svg>
@@ -234,11 +239,11 @@
           <div class="mono text-xl mt-8 tracking-[0.14em]">•••• •••• •••• 4173</div>
           <div class="flex items-end justify-between mt-6">
             <div>
-              <div class="text-[0.62rem] uppercase tracking-[0.14em]" style="color:#9aa1ad">Cardmember</div>
+              <div class="text-[0.62rem] uppercase tracking-[0.14em]" style="color:#e8f1fb">Cardmember</div>
               <div id="cardName" class="text-sm font-medium mt-0.5"></div>
             </div>
             <div class="text-right">
-              <div class="text-[0.62rem] uppercase tracking-[0.14em]" style="color:#9aa1ad">Credit line</div>
+              <div class="text-[0.62rem] uppercase tracking-[0.14em]" style="color:#e8f1fb">Credit line</div>
               <div id="cardLine" class="mono text-sm font-semibold mt-0.5"></div>
             </div>
           </div>

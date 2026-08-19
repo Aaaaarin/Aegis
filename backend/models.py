@@ -563,6 +563,24 @@ class AgentIdentity(BaseModel):
     active: bool = True
 
 
+class AgentKey(BaseModel):
+    """One registered Ed25519 signing key. The public half and its fingerprint
+    are the registry; the private half is returned once at issuance and never
+    stored, same rule as bearer tokens. `delegated_by` marks a mandate key:
+    requests signed with it are evaluated against the delegator's policy, so
+    the delegate can never exceed the delegator's scope."""
+    key_id: str
+    agent_id: str
+    public_key: str                    # base64 raw Ed25519 public bytes
+    fingerprint: str                   # sha256 of the raw public bytes, hex
+    created_at: float = 0.0
+    active: bool = True
+    revoked_at: Optional[float] = None
+    revoked_by: str = ""
+    revoked_reason: str = ""           # 'agent-revoked' keys reactivate on restore
+    delegated_by: str = ""             # empty = the agent acts on its own authority
+
+
 class Operator(BaseModel):
     username: str
     display_name: str = ""

@@ -34,7 +34,10 @@ from pydantic import BaseModel
 import auth as auth_mod
 import config
 import demo as demo_mod
+import evidence_map as evidence_mod
+import identity as identity_mod
 import intervention as intervention_mod
+import report as report_mod
 import pricing
 import tasks as task_mod
 from audit import AuditLog
@@ -51,8 +54,8 @@ from models import (ActionRequest, ActorType, EventType, GovernanceConfig,
                     InterventionVerdict, OfflineGrant, OperatorResolution,
                     Outcome, Policy, Role)
 from policy_engine import validate_policy
-from seed import (seed_accounts, seed_agent_tokens, seed_config, seed_operators,
-                  seed_policies)
+from seed import (seed_accounts, seed_agent_keys, seed_agent_tokens, seed_config,
+                  seed_operators, seed_policies)
 from simulate import simulate_policy
 from spend import SpendTracker
 from store import Store
@@ -187,6 +190,7 @@ class AppState:
     metrics: Metrics
     limiter: RateLimiter
     agent_limiter: RateLimiter
+    replay: identity_mod.ReplayCache
 
 
 S = AppState()
@@ -265,6 +269,7 @@ def _build_state() -> None:
     S.metrics = Metrics()
     S.limiter = RateLimiter(capacity=240, refill_per_second=120)
     S.agent_limiter = RateLimiter(capacity=600, refill_per_second=300)
+    S.replay = identity_mod.ReplayCache()
 
     if store.is_empty():
         policies = seed_policies()
@@ -280,6 +285,11 @@ def _build_state() -> None:
             store.save_rate(currency, rate)
 
     S.policies = store.load_policies()
+    # Signing keys are minted here rather than inside the is_empty branch so a
+    # database created before the signed-identity build gets its keys on the
+    # next boot: the registry must never be empty on an upgraded instance.
+    if not store.agent_keys():
+        seed_agent_keys(S.authn, list(S.policies.values()))
     S.config = store.load_config() or seed_config()
     # The demo/rehearsal surface is gated by the environment, not by stored
     # config: the console shows only real traffic unless AEGIS_DEMO_MODE is set.
@@ -349,19 +359,63 @@ def _bearer(request: Request) -> str:
     return header[7:].strip() if header.lower().startswith("bearer ") else ""
 
 
+def _agent_auth_failed(detail: str) -> HTTPException:
+    S.metrics.auth_failures += 1
+    S.incidents.record_auth_failure(time.time())
+    return HTTPException(status_code=401, detail=detail)
+
+
 async def current_agent(request: Request) -> str:
     """The ONLY source of agent identity. `agent_id` in the body is ignored.
+
+    Two parallel credentials resolve here. A bearer token is the original
+    path and is untouched. An Ed25519 signature (RFC 9421 profile, see
+    identity.py) is the cryptographic path: the keyid names a registered
+    public key, the signature covers method, path and body, freshness is
+    bounded by the clock and replay by the nonce cache. Which key signed —
+    and any delegation it carries — lands on request.state so the decision
+    can name it.
 
     Async on purpose: a sync dependency is dispatched to the threadpool by
     FastAPI, and the lookup is an in-memory cache hit, so the handoff cost more
     than the work."""
     token = _bearer(request)
-    agent_id = S.authn.agent_from_token(token)
-    if not agent_id:
-        S.metrics.auth_failures += 1
-        S.incidents.record_auth_failure(time.time())
-        raise HTTPException(status_code=401, detail="invalid or missing agent token")
-    return agent_id
+    if token:
+        agent_id = S.authn.agent_from_token(token)
+        if not agent_id:
+            raise _agent_auth_failed("invalid or missing agent token")
+        return agent_id
+
+    parsed = identity_mod.parse_signature(request.headers)
+    if parsed is None:
+        raise _agent_auth_failed("invalid or missing agent token")
+    if not config.signed_identity():
+        raise _agent_auth_failed("signed identity is disabled on this gateway")
+    key = S.authn.key_for_request(parsed["key_id"])
+    if key is None:
+        raise _agent_auth_failed(f"unknown signing key '{parsed['key_id']}'")
+    body = await request.body()
+    ok, why = identity_mod.verify_signature(key.public_key, request.method,
+                                            request.url.path, body, parsed)
+    if not ok:
+        raise _agent_auth_failed(why)
+    if not S.replay.accept(parsed["key_id"], parsed["nonce"]):
+        raise _agent_auth_failed(f"nonce replay for key '{parsed['key_id']}'")
+    # An individually retired key is refused at the door; a key deactivated by
+    # an agent revocation authenticates and is then DENIED by the pipeline's
+    # revocation gate, so the refusal streams to the console naming the key.
+    if not key.active and not S.control.is_revoked(key.agent_id):
+        raise _agent_auth_failed(
+            f"signing key '{key.key_id}' ({key.fingerprint[:12]}…) is not active")
+    agent = S.store.agent(key.agent_id)
+    if agent is None or not agent.active:
+        raise _agent_auth_failed(f"agent credential for '{key.agent_id}' is deactivated")
+    request.state.aegis_credential = {"key_id": key.key_id,
+                                      "fingerprint": key.fingerprint}
+    if key.delegated_by:
+        request.state.aegis_delegation = {"delegated_by": key.delegated_by,
+                                          "key_id": key.key_id}
+    return key.agent_id
 
 
 def current_operator(request: Request) -> Principal:
@@ -471,12 +525,24 @@ async def health():
 
 
 @app.post("/v1/agent/action")
-async def agent_action(req: ActionRequest, agent_id: str = Depends(current_agent)):
+async def agent_action(req: ActionRequest, request: Request,
+                       agent_id: str = Depends(current_agent)):
     if not S.agent_limiter.allow(f"agent:{agent_id}"):
         S.metrics.rate_limited += 1
         raise HTTPException(status_code=429, detail="rate limit exceeded")
-    # Identity comes from the token. Whatever the body claimed is discarded.
+    # Identity comes from the credential. Whatever the body claimed is
+    # discarded — including any self-asserted credential or delegation keys,
+    # which only the server may write, from the verified signature.
     req.agent_id = agent_id
+    if isinstance(req.metadata, dict):
+        req.metadata.pop("_credential", None)
+        req.metadata.pop("_delegation", None)
+    credential = getattr(request.state, "aegis_credential", None)
+    if credential:
+        req.metadata["_credential"] = credential
+    delegation = getattr(request.state, "aegis_delegation", None)
+    if delegation:
+        req.metadata["_delegation"] = delegation
     # decide() is synchronous and includes a SQLite write; running it on the
     # event loop blocked the WebSocket feed and every admin request behind each
     # decision, so the operator lost visibility exactly when volume spiked.
@@ -796,12 +862,23 @@ class RegisterAgentBody(BaseModel):
 @app.post("/admin/agents/register")
 async def register_agent(body: RegisterAgentBody,
                          principal: Principal = Depends(requires(auth_mod.P_AGENT_REGISTER))):
+    # Registering a brand-new agent identity is break-glass only, stricter than
+    # the P_AGENT_REGISTER permission it shares with agent owners for managing
+    # keys on agents that already exist.
+    if principal.role != Role.ADMIN:
+        raise HTTPException(
+            status_code=403,
+            detail=f"role '{principal.role.value}' cannot register a new agent; "
+                   "only the break-glass admin can")
     agent_id = (body.agent_id or "").strip()
     if not agent_id or len(agent_id) > 64:
         raise HTTPException(status_code=422, detail="agent_id required, max 64 chars")
     if S.store.agent(agent_id) is not None:
         raise HTTPException(status_code=409, detail="agent already exists; rotate instead")
     token = S.authn.issue_agent_token(agent_id, body.name.strip(), body.owner.strip())
+    # Registration also mints the agent's Ed25519 signing keypair. The private
+    # half is returned once, here, and never stored — same rule as the token.
+    private_key, key = S.authn.issue_agent_key(agent_id)
     # A newly registered agent holds no policy, so it default-denies every action
     # until a risk officer authors one. Least privilege by construction.
     if agent_id not in S.policies:
@@ -813,11 +890,81 @@ async def register_agent(body: RegisterAgentBody,
         S.store.save_policy(empty)
     _audit_operator(principal, event_type=EventType.CONTROL, agent_id=agent_id,
                     action="agent.register",
-                    reason=f"Agent {agent_id} registered by {principal.id}")
+                    reason=(f"Agent {agent_id} registered by {principal.id}; signing "
+                            f"key {key.key_id} ({key.fingerprint[:12]}…) issued"))
     await ws_manager.broadcast({"type": "control", "data": {"event": "agent_registered",
                                                             "agent_id": agent_id}})
     return {"ok": True, "agent_id": agent_id, "token": token,
-            "note": "This token is shown once. Store it in the worker's environment now."}
+            "signing_key": {"key_id": key.key_id, "private_key": private_key,
+                            "fingerprint": key.fingerprint, "algorithm": "ed25519"},
+            "note": ("This token and private key are shown once. Store them in "
+                     "the worker's environment now.")}
+
+
+class IssueKeyBody(BaseModel):
+    delegated_by: str = ""
+
+
+@app.post("/admin/agents/{agent_id}/keys")
+async def issue_agent_key(agent_id: str, body: IssueKeyBody,
+                          principal: Principal = Depends(requires(auth_mod.P_AGENT_REGISTER))):
+    """Mint an additional signing key for an existing agent. With
+    `delegated_by`, the key is a mandate: requests signed with it are evaluated
+    against the delegator's policy and spend the delegator's budget, so the
+    delegate can never exceed the delegator's scope."""
+    if S.store.agent(agent_id) is None:
+        raise HTTPException(status_code=404, detail="unknown agent")
+    delegated_by = (body.delegated_by or "").strip()
+    if delegated_by:
+        if delegated_by == agent_id:
+            raise HTTPException(status_code=422, detail="an agent cannot delegate to itself")
+        if delegated_by not in S.policies:
+            raise HTTPException(status_code=404, detail="unknown delegating agent")
+    private_key, key = S.authn.issue_agent_key(agent_id, delegated_by=delegated_by)
+    _audit_operator(principal, event_type=EventType.CONTROL, agent_id=agent_id,
+                    action="agent.key_issue",
+                    reason=(f"Signing key {key.key_id} ({key.fingerprint[:12]}…) issued "
+                            f"to {agent_id} by {principal.id}"
+                            + (f", delegated by {delegated_by}: requests under this "
+                               f"key are bounded by {delegated_by}'s policy"
+                               if delegated_by else "")))
+    await ws_manager.broadcast({"type": "control", "data": {"event": "key_issued",
+                                                            "agent_id": agent_id}})
+    return {"ok": True, "agent_id": agent_id,
+            "signing_key": {"key_id": key.key_id, "private_key": private_key,
+                            "fingerprint": key.fingerprint, "algorithm": "ed25519",
+                            "delegated_by": delegated_by},
+            "note": "The private key is shown once and never stored."}
+
+
+@app.get("/admin/registry")
+async def agent_registry(principal: Principal = Depends(requires(auth_mod.P_VIEW))):
+    """The identity registry: every registered signing key, its fingerprint,
+    issuance date, status, delegation edge and the authority scope (policy)
+    behind it. This is the panel Amex ACE names 'Agent Registration' and has
+    not shipped; here it is the view the enforcement path actually reads."""
+    agents = {a.agent_id: a for a in S.store.agents()}
+    rows = []
+    for key in S.store.agent_keys():
+        scope_id = key.delegated_by or key.agent_id
+        policy = S.policies.get(scope_id)
+        agent = agents.get(key.agent_id)
+        rows.append({
+            "key_id": key.key_id,
+            "agent_id": key.agent_id,
+            "agent_name": (agent.name if agent and agent.name else key.agent_id),
+            "fingerprint": key.fingerprint,
+            "issued_at": key.created_at,
+            "status": "revoked" if not key.active else "active",
+            "revoked_at": key.revoked_at,
+            "revoked_by": key.revoked_by,
+            "delegated_by": key.delegated_by,
+            "agent_revoked": S.control.is_revoked(key.agent_id),
+            "scope": {"policy_id": scope_id,
+                      "policy_version": policy.version if policy else None,
+                      "actions": sorted(policy.allowed_actions()) if policy else []},
+        })
+    return {"signed_identity": config.signed_identity(), "keys": rows}
 
 
 @app.post("/admin/agents/{agent_id}/rotate")
@@ -967,6 +1114,46 @@ async def agent_dossier(agent_id: str,
                            for i in S.incidents.open_incidents()
                            if i.agent_id == agent_id],
     }
+
+
+# ---- the fleet leading-indicator report ----------------------------------
+@app.get("/admin/reports/fleet")
+async def fleet_report(threshold: float = report_mod.NEAR_MISS_THRESHOLD,
+                       format: str = "json",
+                       principal: Principal = Depends(requires(auth_mod.P_VIEW))):
+    """The post-run report: what is about to happen, computed live from the
+    chain and the current policy state on every request. The dossier answers
+    "what happened"; this surfaces near-misses, decayed grants, drift,
+    never-bound controls, HITL health and concentration — each line citing the
+    audit sequences behind it. `format=download` returns the same JSON as a
+    file, the artifact a control owner attaches to their evidence pack."""
+    threshold = min(max(threshold, 0.5), 1.0)
+    records = await run_in_threadpool(S.audit.query, limit=200_000)
+    holds = await run_in_threadpool(S.store.all_holds)
+    body = report_mod.build_fleet_report(
+        records=records, policies=S.policies, holds=holds,
+        journeys=S.journeys.journeys, fleet_daily_cap=S.config.fleet_daily_cap,
+        chain_head=S.audit.last_hash, near_miss_threshold=threshold)
+    body["generated_by"] = {"operator": principal.id, "role": principal.role.value}
+    # The jurisdiction view: the same run's evidence resolved against each
+    # obligation set. The mapping is static data; the control notes are live,
+    # so a row points at the running feature, not a claim about one.
+    body["evidence_map"] = evidence_mod.build_evidence_view({
+        "registry_keys": len(S.store.agent_keys()),
+        "policies": len(S.policies),
+        "chain_records": len(records),
+        "holds": len(holds),
+        "estop_events": sum(1 for r in records
+                            if r.action == "control.emergency_stop"),
+        "open_incidents": len(S.incidents.open_incidents()),
+    })
+    if format == "download":
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        return Response(
+            json.dumps(body, indent=2), media_type="application/json",
+            headers={"Content-Disposition":
+                     f'attachment; filename="aegis-fleet-report-{stamp}.json"'})
+    return body
 
 
 @app.get("/admin/economics")
@@ -1158,19 +1345,31 @@ async def resume(body: StopBody,
 @app.post("/admin/agent/{agent_id}/revoke")
 async def revoke(agent_id: str, body: StopBody,
                  principal: Principal = Depends(requires(auth_mod.P_CONTROL_REVOKE))):
-    S.control.revoke(agent_id, by=principal.id, reason=body.reason.strip())
+    # Same latency measurement as the kill switch: revocation-by-key must be
+    # provably instant, so the flip is timed and returned.
+    t0 = time.perf_counter()
+    keys = S.control.revoke(agent_id, by=principal.id, reason=body.reason.strip())
+    latency_ms = round((time.perf_counter() - t0) * 1000, 4)
+    S.authn.forget_agent_keys()
+    key_note = ("; signing key " + ", ".join(
+        f"{k.key_id} ({k.fingerprint[:12]}…)" for k in keys) + " revoked"
+        if keys else "")
     _audit_operator(principal, event_type=EventType.CONTROL, agent_id=agent_id,
                     action="control.revoke", outcome=Outcome.DENY,
-                    reason=f"{agent_id} revoked by {principal.id}: {body.reason.strip() or 'no reason given'}")
+                    reason=(f"{agent_id} revoked by {principal.id}: "
+                            f"{body.reason.strip() or 'no reason given'}{key_note}"))
     await ws_manager.broadcast({"type": "control", "data": {"event": "revoke",
                                                             "agent_id": agent_id}})
-    return {"ok": True, "revoked": agent_id}
+    return {"ok": True, "revoked": agent_id, "flip_latency_ms": latency_ms,
+            "revoked_keys": [{"key_id": k.key_id, "fingerprint": k.fingerprint}
+                             for k in keys]}
 
 
 @app.post("/admin/agent/{agent_id}/restore")
 async def restore(agent_id: str, body: StopBody,
                   principal: Principal = Depends(requires(auth_mod.P_CONTROL_REVOKE))):
     S.control.restore(agent_id, by=principal.id)
+    S.authn.forget_agent_keys()
     _audit_operator(principal, event_type=EventType.CONTROL, agent_id=agent_id,
                     action="control.restore",
                     reason=f"{agent_id} restored by {principal.id}")
@@ -1474,6 +1673,12 @@ async def demo_reset(principal: Principal = Depends(requires(auth_mod.P_DEMO))):
     S.incidents.reset()        # rolling denial windows, not just the incident table
     S.economics.reset()        # value, cost and blocked-value tallies
     S.control.reload()
+    # The reset cleared revocations, so keys those revocations deactivated come
+    # back too — otherwise a rehearsal quarantine would leave an agent's
+    # signature dead on the next run with no revocation to explain it.
+    for agent_id in list(S.policies):
+        S.store.set_agent_keys_active(agent_id, True, by="demo-reset")
+    S.authn.forget_agent_keys()
     S.spend = SpendTracker(S.config.fleet_daily_cap, S.store)
     S.gateway.spend = S.spend
     for acct in seed_accounts():
@@ -1527,6 +1732,11 @@ def index():
 def app_js():
     return FileResponse(FRONTEND / "app.js", media_type="application/javascript",
                         headers=_NO_CACHE)
+
+
+@app.get("/logo.png")
+def logo():
+    return FileResponse(FRONTEND / "logo.png", media_type="image/png")
 
 
 @app.get("/journey")

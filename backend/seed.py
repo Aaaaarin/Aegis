@@ -58,7 +58,7 @@ DEMO_OPERATORS: list[tuple[str, str, str, Role]] = [
     ("approver", "approve123", "Marco Silva · Finance Approver", Role.APPROVER),
     ("owner", "owner123", "Sam Iyer · Agent Platform", Role.AGENT_OWNER),
     ("auditor", "audit123", "Lena Fischer · Internal Audit", Role.AUDITOR),
-    ("admin", "aegis123", "Break-glass Admin", Role.ADMIN),
+    ("admin", "aegis123", "Break-Glass Admin", Role.ADMIN),
 ]
 
 
@@ -70,7 +70,8 @@ def seed_policies() -> list[Policy]:
             agent_id="application-agent",
             name="Application Intake Agent",
             description=("Takes the application, verifies identity, pulls the bureau "
-                         "file and screens for fraud. Holds no credit authority (SoD)."),
+                         "file and screens for fraud — but can't make the credit "
+                         "decision itself."),
             allow=[
                 AllowRule(action="identity.verify", conditions=Conditions(
                     velocity=Velocity(max_count=60, per_seconds=60))),
@@ -90,7 +91,7 @@ def seed_policies() -> list[Policy]:
             agent_id="decisioning-agent",
             name="Credit Decisioning Agent",
             description=("Approves or declines the application and assigns the credit "
-                         "line. Barred from screening the applicant it decides on (SoD)."),
+                         "line — but can't screen the applicant it decides on."),
             allow=[AllowRule(action="credit.decision", conditions=Conditions(
                 # The amount on this action is the credit line being extended, so
                 # the per-action ceiling is the largest line one agent may grant
@@ -179,8 +180,8 @@ def seed_policies() -> list[Policy]:
         Policy(
             agent_id="dispute-agent",
             name="Dispute Resolution Agent",
-            description=("Files chargebacks and issues provisional credit. It can "
-                         "open a dispute or credit one, never approve its own (SoD)."),
+            description=("Files chargebacks and issues provisional credit — but "
+                         "can't approve its own dispute."),
             allow=[
                 AllowRule(action="dispute.file", conditions=Conditions(
                     velocity=Velocity(max_count=30, per_seconds=60))),
@@ -272,6 +273,52 @@ def seed_agent_tokens(authenticator, policies: list[Policy]) -> dict[str, str]:
 
 def load_agent_tokens() -> dict[str, str]:
     for path in (_tokens_path(), TOKENS_FILE):
+        if path.exists():
+            try:
+                return json.loads(path.read_text())
+            except Exception:
+                continue
+    return {}
+
+
+def _keys_path() -> Path:
+    from store import DEFAULT_DB          # keys live beside the database too
+    return Path(DEFAULT_DB).resolve().with_name("agent_keys.json")
+
+
+KEYS_FILE = Path(__file__).with_name("agent_keys.json")
+
+
+def seed_agent_keys(authenticator, policies: list[Policy]) -> dict[str, dict]:
+    """Issue one Ed25519 signing keypair per agent, plus the fleet's one
+    delegation edge: a key held by the dispute agent under the servicing
+    agent's mandate. During a dispute the cardmember's account gets annotated,
+    and `account.update` is servicing's grant, not dispute's — so the dispute
+    agent carries a mandate key bounded by servicing's policy rather than a
+    wider grant of its own. Private keys land in agent_keys.json (gitignored)
+    for the local worker scripts, same convenience rule as agent_tokens.json."""
+    keys: dict[str, dict] = {}
+    for p in policies:
+        private_b64, key = authenticator.issue_agent_key(p.agent_id)
+        keys[p.agent_id] = {"key_id": key.key_id, "private_key": private_b64,
+                            "fingerprint": key.fingerprint}
+    if any(p.agent_id == "dispute-agent" for p in policies) \
+            and any(p.agent_id == "servicing-agent" for p in policies):
+        private_b64, key = authenticator.issue_agent_key(
+            "dispute-agent", delegated_by="servicing-agent")
+        keys["dispute-agent@servicing-agent"] = {
+            "key_id": key.key_id, "private_key": private_b64,
+            "fingerprint": key.fingerprint, "agent_id": "dispute-agent",
+            "delegated_by": "servicing-agent"}
+    try:
+        _keys_path().write_text(json.dumps(keys, indent=2))
+    except OSError:
+        pass          # in-memory / read-only runs simply do not get a key file
+    return keys
+
+
+def load_agent_keys() -> dict[str, dict]:
+    for path in (_keys_path(), KEYS_FILE):
         if path.exists():
             try:
                 return json.loads(path.read_text())

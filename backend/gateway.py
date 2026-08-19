@@ -87,6 +87,30 @@ class Gateway:
 
     # ---- helpers ---------------------------------------------------------
     @staticmethod
+    def _scope_of(req: ActionRequest) -> tuple[str, Optional[dict]]:
+        """Whose authority governs this request. Normally the acting agent's
+        own; for a request signed with a delegated key it is the delegator's,
+        so the delegate can never exceed the delegator's scope. `_delegation`
+        is written by the server after signature verification and stripped
+        from anything a client sends — an agent cannot assert a mandate."""
+        delegation = None
+        if isinstance(req.metadata, dict):
+            candidate = req.metadata.get("_delegation")
+            if isinstance(candidate, dict) and candidate.get("delegated_by"):
+                delegation = candidate
+        return (delegation["delegated_by"] if delegation else req.agent_id), delegation
+
+    @staticmethod
+    def _credential_of(req: ActionRequest) -> Optional[dict]:
+        """Which signing key authenticated this request, if one did. Written by
+        the server after verification; used so a denial can name the key."""
+        if isinstance(req.metadata, dict):
+            candidate = req.metadata.get("_credential")
+            if isinstance(candidate, dict) and candidate.get("key_id"):
+                return candidate
+        return None
+
+    @staticmethod
     def _telemetry(req: ActionRequest) -> tuple[str, int, int, float]:
         """Agent-reported model usage, if the worker attached any. Priced here so
         the cost lands on the audit record and in economics from one source."""
@@ -130,11 +154,14 @@ class Gateway:
                   actor_type: ActorType = ActorType.AGENT, actor_id: str = "",
                   event_type: EventType = EventType.DECISION) -> DecisionResponse:
         model, in_tok, out_tok, tok_cost = self._telemetry(req)
+        # policy_id names the policy that actually governed: the delegator's
+        # for a mandate request, the agent's own otherwise.
+        scope_id, _ = self._scope_of(req)
         try:
             rec = self.audit.append(
                 agent_id=req.agent_id, action=req.action, amount=req.amount,
                 currency=req.currency, counterparty=req.counterparty, mcc=req.mcc,
-                outcome=outcome, reason=reason, policy_id=req.agent_id,
+                outcome=outcome, reason=reason, policy_id=scope_id,
                 risk_score=risk_score, timestamp=now, amount_usd=amount_usd,
                 actor_type=actor_type, actor_id=actor_id or req.agent_id,
                 event_type=event_type, policy_version=policy_version,
@@ -157,7 +184,7 @@ class Gateway:
             outcome=outcome, reason=reason, agent_id=req.agent_id, action=req.action,
             amount=req.amount, currency=req.currency, amount_usd=amount_usd,
             counterparty=req.counterparty, mcc=req.mcc, risk_score=risk_score,
-            policy_id=req.agent_id, checks=checks, seq=seq,
+            policy_id=scope_id, checks=checks, seq=seq,
             latency_ms=round((perf_counter() - t0) * 1000, 4), timestamp=now,
             request_id=req.request_id)
 
@@ -166,29 +193,44 @@ class Gateway:
         """Every hard control, in order, fail-closed. Called by the action path
         AND by the approval path, which is what makes an approval unable to
         outrun the kill switch, a revocation or a consumed cap."""
+        scope_id, delegation = self._scope_of(req)
+        credential = self._credential_of(req)
+
         # 1. Emergency stop.
         if self.control.is_halted():
             return GateResult(False, "Fleet emergency-stopped", [CheckResult(
                 name="emergency_stop", passed=False,
                 detail=self.control.halt_reason() or "fleet halted")], req.amount)
 
-        # 2. Per-agent revocation.
-        if self.control.is_revoked(req.agent_id):
-            reason = self.control.revocation_reason(req.agent_id)
-            return GateResult(False, f"Agent '{req.agent_id}' is revoked", [CheckResult(
-                name="revocation", passed=False,
-                detail=reason or "agent revoked")], req.amount)
+        # 2. Per-agent revocation. A delegated request dies with either party:
+        # the mandate is worth nothing once the delegator is revoked.
+        for who in dict.fromkeys((req.agent_id, scope_id)):
+            if self.control.is_revoked(who):
+                reason = self.control.revocation_reason(who)
+                key_note = (f" (signing key {credential['key_id']} "
+                            f"{credential.get('fingerprint', '')[:12]}… rejected)"
+                            if credential else "")
+                return GateResult(
+                    False, f"Agent '{who}' is revoked{key_note}",
+                    [CheckResult(name="revocation", passed=False,
+                                 detail=(reason or "agent revoked") + key_note)],
+                    req.amount)
 
-        # 3. Identity: unknown agent -> default deny.
-        policy = self.policies.get(req.agent_id)
+        # 3. Identity: unknown agent -> default deny. Under a delegated key the
+        # governing policy is the DELEGATOR's: the delegate acts inside the
+        # mandate's scope, never its own.
+        policy = self.policies.get(scope_id)
         if policy is None:
-            return GateResult(False, f"Unknown agent '{req.agent_id}' (default-deny)",
+            return GateResult(False, f"Unknown agent '{scope_id}' (default-deny)",
                               [CheckResult(name="identity", passed=False,
                                            detail="no policy for agent")], req.amount)
+        identity_detail = (
+            f"policy v{policy.version} for '{scope_id}' "
+            f"(delegated: {req.agent_id} acting under {scope_id}'s mandate)"
+            if delegation else f"policy v{policy.version} for '{req.agent_id}'")
         checks = [CheckResult(name="emergency_stop", passed=True, detail="fleet running"),
                   CheckResult(name="revocation", passed=True, detail="agent active"),
-                  CheckResult(name="identity", passed=True,
-                              detail=f"policy v{policy.version} for '{req.agent_id}'")]
+                  CheckResult(name="identity", passed=True, detail=identity_detail)]
 
         # 4. Currency normalization. A missing rate is a denial, never a guess.
         try:
@@ -224,17 +266,19 @@ class Gateway:
                     f"Downstream systems not ready: {', '.join(missing)}",
                     checks, amount_usd, policy=policy)
 
-        # 7. Spend caps (per-txn, daily, per-MCC, fleet) + velocity.
+        # 7. Spend caps (per-txn, daily, per-MCC, fleet) + velocity. A mandate
+        # spends the DELEGATOR's budget: counters run under the scope agent, so
+        # delegation is never a second, uncounted wallet.
         velocity = self._velocity_for(policy, req.action)
         spend_ok, spend_reason, spend_checks = self.spend.check(
-            req.agent_id, amount_usd, req.mcc, policy.caps, velocity, now)
+            scope_id, amount_usd, req.mcc, policy.caps, velocity, now)
         checks += spend_checks
         if not spend_ok:
             return GateResult(False, spend_reason, checks, amount_usd, policy=policy,
                               velocity=velocity)
 
         # 8. Risk scoring (advisory: decides HOLD vs ALLOW, never overrides above).
-        vcount = self.spend.snapshot(req.agent_id, velocity, now)["velocity_count"]
+        vcount = self.spend.snapshot(scope_id, velocity, now)["velocity_count"]
         vmax = velocity.max_count if velocity else 0
         score, factors = risk_mod.score(
             req, policy.caps, self._counterparty_stats(req.agent_id, req.counterparty),
@@ -257,7 +301,8 @@ class Gateway:
             system = req.metadata.get("system")
             if isinstance(system, str):
                 self.downstream.mark_ready(self._readiness_subject(req), system, now)
-        self.spend.reserve(req.agent_id, amount_usd, req.mcc, now)
+        scope_id, _ = self._scope_of(req)
+        self.spend.reserve(scope_id, amount_usd, req.mcc, now)
         if req.counterparty and self.store is not None:
             self.store.record_counterparty(req.agent_id, req.counterparty, amount_usd, now)
         if self.ledger is not None and seq is not None:
@@ -282,7 +327,9 @@ class Gateway:
         self.expire_holds(now)
 
         with self._lock:
-            self.spend.record_attempt(req.agent_id, now)
+            # Attempts count under the governing scope, so a mandate cannot be
+            # used to sidestep the delegator's velocity window.
+            self.spend.record_attempt(self._scope_of(req)[0], now)
             gate = self._run_gates(req, now)
             pv = gate.policy.version if gate.policy else 0
 
@@ -442,7 +489,7 @@ class Gateway:
                 # model_validate rather than model_copy: copy skips validators,
                 # and the amount ceiling and currency shape are controls.
                 req = ActionRequest.model_validate(req.model_dump() | deltas)
-            self.spend.record_attempt(req.agent_id, now)
+            self.spend.record_attempt(self._scope_of(req)[0], now)
             gate = self._run_gates(req, now)
             pv = gate.policy.version if gate.policy else 0
 

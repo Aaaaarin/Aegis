@@ -52,11 +52,11 @@ later. That link is what makes this a control plane rather than a dashboard.
 
 | # | Requirement | How Aegis does it |
 |---|---|---|
-| 1 | **Granular per-agent permissions** | Declarative, default-deny policy per agent: allowed `action × resource` under conditions (max amount, MCC allow-list, counterparty allow/deny, time window, velocity) + **separation-of-duties**, enforced between agents and between humans. Agent identity comes from a bearer token, never from a request field. |
+| 1 | **Granular per-agent permissions** | Declarative, default-deny policy per agent: allowed `action × resource` under conditions (max amount, MCC allow-list, counterparty allow/deny, time window, velocity) + **separation-of-duties**, enforced between agents and between humans. Agent identity comes from a registered Ed25519 signing key (RFC 9421-style signed requests) or a bearer token, never from a request field. A delegated key acts under the delegator's policy, so a mandate can never exceed the scope of the agent that granted it. |
 | 2 | **Dynamic spend caps, real-time** | Atomic check-and-reserve counters: per-transaction, per-agent daily, **per-merchant-category daily**, per-fleet daily, and a rolling velocity window that counts attempts rather than successes. Every figure is FX-normalized to USD first. Live cap edits take effect on the next action, and counters survive a restart. |
 | 3 | **Revocation + emergency stop** | Per-agent revoke and a global kill switch, both checked first (fail-closed) and both re-checked when a held payment is released. Fleet halt flips in **~0.01 ms**, denies the next action, and survives a process restart. An automatic incident engine quarantines an agent on a burst of denials. |
 | 4 | **Full action log** | Append-only, **hash-chained** audit log covering agent actions *and* operator actions: who stopped the fleet, who raised a cap, who released a payment. Any alteration breaks the chain and the verifier pinpoints the record. Filterable, exportable as signed-context JSON or CSV, with chain checkpoints. |
-| 5 | **Operator dashboard** | Single-page console with six role-gated personas: per-agent policy editor with versions, rollback and what-if simulation, live decision feed with a per-control drill-down, spend gauges, HOLD queue with timeout and escalation, incident panel, account balances, audit viewer, export and integrity check, emergency-stop / revoke, and a live view of real traffic driven from the customer screen. |
+| 5 | **Operator dashboard** | Console with six role-gated personas across five linkable sections (Overview, Fleet, Audit, Reports, Settings): per-agent policy editor with versions, rollback and what-if simulation, live decision feed with a per-control drill-down, spend gauges, HOLD queue with timeout and escalation, incident panel, account balances, audit viewer, export and integrity check, emergency-stop / revoke, and a live view of real traffic driven from the customer screen. |
 | 6 | **Downstream readiness** | The control that is not about the actor. `card.activate` is denied until all seven systems the card depends on report ready for that applicant, so a card cannot go live before the authorization host holds its credit line. This is the only gate here where a DENY protects the customer rather than the bank, and readiness flips only as a consequence of an ALLOWed, audited provisioning action. |
 | 7 | **The agent dossier** | Every other panel is a view onto *decisions* and answers "was this action allowed". Clicking an agent answers the other question a bank has to settle: **should this agent hold this authority, at this cost?** Four sections, all derived from the enforcement chain rather than declared anywhere. See below. |
 
@@ -85,6 +85,37 @@ they multiply are real decisions from the hash chain. Nothing here is a claim
 about anyone's book, and agent runtime is deliberately not modeled at all: the
 only latency shown is Aegis's own measured enforcement overhead.
 
+## The fleet report
+
+The dossier answers "what happened". The **fleet report** answers the question
+a control owner has after a run: *what is about to happen?* Same argument as
+the dossier — the control plane is the only component that sees every attempt,
+allowed and denied alike — extended forward. Six sections, computed live from
+the chain and current policy state on every generation, never pre-written:
+**near-misses** (actions that passed every hard control while riding within
+10% of one — the $240 drain credits under the $250 ceiling live here, not in
+the denials), **permission decay** (grants with zero attempts over the
+window), **behavioural drift** (each agent against its own baseline),
+**control saturation** (which defined controls have ever actually bound a
+denial; zero is flagged as dead policy or untested defence, without deciding
+which), **HITL health** (hold volume, median time to decision, expiry-as-deny
+and override rates), and **concentration** (fleet-wide blast radius, ranked).
+Every line cites the audit sequence numbers behind it, empty sections render
+as checked-and-empty rather than hidden, and the whole thing downloads as
+JSON from the console.
+
+The report carries an **evidence map**: the same run's artifacts resolved
+against five regulators' obligation sets (RBI draft MRM guidance 2026, SR
+26-2 / OCC 2026-13 with its explicit agentic-AI scope exclusion, EU AI Act
+Art. 50 and the deferred Annex III(5)(b), MAS AI risk guidelines, PRA
+SS1/23), switchable live in the console. Every row says **Evidenced,
+Partially evidenced or Not covered** and never anything stronger: no tool
+makes an institution meet a regulation, an accountable officer attests, and
+Aegis is the system of record for the artifacts they attest over. Each
+jurisdiction deliberately shows its Not covered rows (board cadence,
+independent validation, the model's own conceptual soundness); an all-green
+map would be the tell of a tool overclaiming.
+
 ## The enforcement pipeline
 
 Every action hits `POST /v1/agent/action` with the agent's bearer token and runs
@@ -112,13 +143,15 @@ the kill switch, a revocation or a consumed cap.
   including a payment already held for approval.
 - **Auditability:** whole-log hash verification; a simulated tamper is detected
   and localized to the exact sequence number.
-- **Enforcement accuracy:** 149 automated tests, including an adversarial suite
+- **Enforcement accuracy:** 233 automated tests, including an adversarial suite
   that replays twelve demonstrated enforcement bypasses, two audit defects and
   four state-durability defects and asserts each one is closed, plus a journey
   suite covering stage sequencing, readiness and the hold-resume path, an
   economics suite that pins the dossier's claims, and a worker suite that drives
   the real agent runtime end-to-end through the gateway (claim a task, act, and
-  record the governed outcome). A further seven Postgres-parity tests run against
+  record the governed outcome), and a signed-identity suite that probes the
+  Ed25519 path one bypass at a time (tampered body, forged key, nonce replay,
+  stale timestamp, revoked key, over-scope delegation). A further seven Postgres-parity tests run against
   a real database when `AEGIS_TEST_PG_URL` is set.
 
 ## What happens when Aegis is down
@@ -152,7 +185,7 @@ inline fallback, launch the worker fleet in a second terminal:
 python agents/fleet.py        # one worker per agent, each with its own token
 python agents/worker.py servicing-agent   # or a single agent
 python agents/rogue.py        # prompt-injected servicing agent — $0 out, $720 frozen, then quarantined
-python -m pytest tests/ -q    # 199 tests (7 Postgres-parity tests skip without a DSN)
+python -m pytest tests/ -q    # 233 tests (7 Postgres-parity tests skip without a DSN)
 ```
 
 Set `ANTHROPIC_API_KEY` before launching the fleet and each worker reasons with
@@ -214,7 +247,7 @@ that were stubs in the hackathon build are now the production piece:
 | In-process declarative PDP | Roadmap: **OPA / Cedar** behind the same `evaluate()`. |
 | Spend counters | Roadmap: **Redis** atomic counters behind the same `SpendTracker` (today written through to the store). |
 | Hash chain + local checkpoints | Roadmap: **signed** checkpoints anchored externally. |
-| Bearer-token agent identity | Roadmap: **mTLS / SPIFFE** workload identity. |
+| Agent identity | **Done.** Per-agent Ed25519 keys and RFC 9421-style signed requests (`keyid` + signature over method, path and body, with freshness and replay bounds), a registry with delegation edges, and revoke-by-key. Bearer tokens remain as the compatible parallel path. Roadmap: mTLS / SPIFFE for transport-layer identity. |
 | Demo operator credentials | Roadmap: the bank's IdP (SSO/OIDC) behind the same role matrix. |
 | Single gateway worker | Roadmap: gateway fleet behind a load balancer. |
 

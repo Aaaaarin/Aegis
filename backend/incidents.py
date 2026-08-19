@@ -77,16 +77,23 @@ class IncidentEngine:
                        auto_quarantined=quarantined)
         inc = self.store.save_incident(inc)
 
+        revoked_keys = []
         if quarantined and not self.control.is_revoked(agent_id):
-            self.control.revoke(agent_id, by="aegis-incident-engine",
-                                reason=f"auto-quarantine: {detail}")
+            revoked_keys = self.control.revoke(agent_id, by="aegis-incident-engine",
+                                               reason=f"auto-quarantine: {detail}")
+        # The chain names the keys the quarantine killed, not just the agent id:
+        # a finding attributed to a cryptographic identity is evidence.
+        key_note = ("; signing key " + ", ".join(
+            f"{k.key_id} ({k.fingerprint[:12]}…)" for k in revoked_keys) + " revoked"
+            if revoked_keys else "")
         try:
             self.audit.append_event(
                 actor_type=ActorType.SYSTEM, actor_id="incident-engine",
                 event_type=EventType.INCIDENT, agent_id=agent_id,
                 action="incident.open", outcome=Outcome.DENY,
                 reason=(f"Incident #{inc.id} ({kind}): {detail}"
-                        + (" — agent auto-quarantined" if quarantined else "")))
+                        + (" — agent auto-quarantined" if quarantined else "")
+                        + key_note))
         except Exception:
             pass   # an audit failure must not swallow the quarantine itself
         if self.on_incident:

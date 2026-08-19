@@ -18,7 +18,13 @@ run.bat
 3. On the console, click **Reset runtime** (needs ops or admin: do the reset
    signed in as `ops`, then sign back in as `approver`). KPIs read 0, feed
    empty, no incidents, no e-stop banner.
-4. Rehearse this script once on the venue machine. The demo needs no network:
+4. The console has five tabs: **Overview** (traffic, approvals, feed, backend
+   writes), **Fleet** (agents, registry, economics, spend), **Audit**,
+   **Reports**, **Settings**. The script names the tab for each beat. Each is
+   linkable (`.../#audit`), so a second window can sit on a different tab. Do
+   not turn on "reopen on the last section" in Settings before a demo: the run
+   should always open on Overview.
+5. Rehearse this script once on the venue machine. The demo needs no network:
    fonts, Tailwind and Chart.js are served locally, FX runs on cached rates,
    and the workers' inline fallback means no second terminal is required.
 
@@ -62,33 +68,51 @@ resolved. The agent could not do this alone, by policy."
 cannot release money, and the person who releases money cannot stop the fleet.
 That separation is enforced server-side, not hidden in the UI."
 
-**2:20 to 3:10. The attack.** Run **Injected agent** from the Rehearsal bar.
+**2:20 to 3:10. The attack.** On **Overview**, run **Injected agent** from the
+Rehearsal bar.
 Narrate the six named attacks as the DENYs stream: over the ceiling, wrong
 category, high-risk category, privilege escalation, another agent's ceiling,
 unapproved activation. Then the drain: 30 credits at $240, riding just under
 the $250 ceiling, indistinguishable from the agent's day job. Quote the
 summary line: **$0 left the building; $720 froze in the approval queue**
 where a human decides, velocity bound on the rest, and the denial burst
-quarantined the agent with nobody clicking anything. Point at the open
-incident and the frozen holds. "Held funds fail closed: a hold nobody answers
-expires as a deny, in the chain."
+quarantined the agent with nobody clicking anything. The quarantine revoked
+the agent's signing key, not just its id: the next denial names the rejected
+key. Point at the open incident and the frozen holds on Overview, then switch
+to **Fleet**, where the Registry panel shows that key flipped to REVOKED. The
+Overview tab keeps the incident count next to its name while you are away from
+it. "Held funds fail closed: a hold nobody answers expires as a deny, in the
+chain."
 
-**3:10 to 3:30. The dossier.** Click the servicing agent. Three findings, ten
+**3:10 to 3:30. The dossier.** Still on **Fleet**, click the servicing agent.
+Three findings, ten
 seconds: a granted action it has never used (least privilege, computed not
 claimed), the binding-control histogram (the whole attack told from the
 agent's side), and the blast radius of revoking it. Then **Fleet economics**:
 one agent over-blocked with dollars named, one agent expensive for nothing.
 "Governance that can only tighten is a tax. This screen argues both ways."
+One more sentence, pointing ahead: "and the report we are about to generate
+will show you the $240 credits that got through, riding at 96% of the
+ceiling."
 
-**3:30 to 3:50. The e-stop.** Hit **EMERGENCY STOP**, type a reason, confirm.
-Banner goes red, every subsequent action denies. Try to approve a held item:
-refused, the stop wins. **Resume fleet**. "The kill switch is a governed
+**3:30 to 3:50. The e-stop.** Hit **EMERGENCY STOP** (it lives in the header,
+so it is reachable from every tab), type a reason, confirm. Banner goes red,
+every subsequent action denies. Back on **Overview**, try to approve a held
+item: refused, the stop wins. **Resume fleet**. "The kill switch is a governed
 action like everything else. It has a name and a reason in the chain."
 
-**3:50 to 4:00. The proof.** **Verify integrity**: the chain checks clean.
-**Simulate tamper**: verification now fails and names the exact record.
-Close: "every claim you just watched is a row in this chain. Nothing we said
-was narration."
+**3:50 to 4:00. The proof.** On **Reports**, **Generate report**: the fleet report computes
+live from the run the room just watched, and the top line is the near-miss
+section naming the $240 drain credits at 96% of the $250 ceiling, each with
+its sequence number. Scroll to the **Evidence map** and switch the
+jurisdiction once, India to EU: same run, same chain, a different
+regulator's question answered in under a second, with the gaps named in
+plain text. Switch to **Audit** and **Verify integrity**: the chain checks
+clean. **Simulate tamper**: verification now fails and names the exact
+record. **Export.**
+Close: "every claim you just watched is a row in this chain, and the report
+you just saw computed did not exist until I clicked. Nothing we said was
+narration."
 
 ## Reset and replay
 
@@ -106,7 +130,7 @@ stage slot at 8pm produce the same numbers. Replay from 0:20.
   application. Total cost: about 30 seconds.
 - Full failure: the backup screen recording, on the phone and on a drive.
 
-## The ten questions, one line each
+## The eleven questions, one line each
 
 1. *What if Aegis goes down?* Agents fail closed: the SDK denies locally when
    the gateway stops answering, and offline grants are signed and bounded.
@@ -116,11 +140,12 @@ stage slot at 8pm produce the same numbers. Replay from 0:20.
 3. *Why not build this in-house?* The same reason banks buy HSMs: the
    enforcement layer must be separate from the thing it governs.
 4. *Real agents or scripts?* Both. Workers claim tasks from a queue and act
-   through the same gateway over HTTP with bearer tokens; with an API key
+   through the same gateway over HTTP, signing requests with per-agent
+   Ed25519 keys (bearer tokens remain as the fallback); with an API key
    they reason with Claude, without one they act deterministically. The
    rehearsal scenarios are labeled as rehearsal.
 5. *What is real today vs roadmap?* Everything on screen is enforced live:
-   199 tests, and the swap table in the README names the honest seams.
+   233 tests, and the swap table in the README names the honest seams.
 6. *Scale?* Sub-millisecond p50 decision overhead in-process; 500-decision
    benchmark runs from the console. The PDP is OPA/Cedar-swappable.
 7. *Postgres or toy storage?* Both backends behind one store interface:
@@ -134,3 +159,7 @@ stage slot at 8pm produce the same numbers. Replay from 0:20.
 10. *What did AI write?* AI-assisted build, human-owned design decisions:
     the enforcement ordering, the fail-closed defaults, the economics model
     and the demo are decisions, and there is a list.
+11. *Are you saying this makes us compliant?* No — it makes the evidence
+    exist. The control owner still attests. Have this ready verbatim: every
+    label in the product says "evidence" for exactly this reason, and the
+    map shows Not covered rows on purpose.
