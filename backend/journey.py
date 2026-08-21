@@ -131,6 +131,34 @@ DISPUTE_STAGES: list[Stage] = [
 STAGE_BY_KEY = {s.key: s for s in ONBOARDING_STAGES + DISPUTE_STAGES}
 ALL_STAGES: list[Stage] = ONBOARDING_STAGES + DISPUTE_STAGES
 
+# The six agents that carry a card journey, in the order the console draws
+# them. `heartbeat-agent` and `payroll-agent` own no stage, so they carry no
+# node in this graph — it is a picture of the journey, not the registry.
+CARD_JOURNEY_AGENTS: list[str] = ["application-agent", "decisioning-agent",
+                                  "fulfillment-agent", "servicing-agent",
+                                  "billpay-agent", "dispute-agent"]
+
+AGENT_LABELS: dict[str, str] = {
+    "application-agent": "Application",
+    "decisioning-agent": "Decisioning",
+    "fulfillment-agent": "Fulfillment",
+    "servicing-agent": "Servicing",
+    "billpay-agent": "Bill Pay",
+    "dispute-agent": "Dispute",
+}
+
+# Short enough to sit inside a graph node; the full sentence from
+# DOWNSTREAM_SYSTEMS still rides along as `description` for a tooltip.
+DOWNSTREAM_SHORT_LABELS: dict[str, str] = {
+    "card_production": "Card production",
+    "network_provisioning": "Network live",
+    "credit_line_loaded": "Credit line",
+    "wallet_token": "Wallet token",
+    "rewards_enrollment": "Rewards",
+    "statement_cycle": "Statement cycle",
+    "fraud_profile": "Fraud profile",
+}
+
 
 # --------------------------------------------------------------------------
 # Blast radius
@@ -207,6 +235,73 @@ def blast_radius(agent_id: str, journeys: Optional[dict] = None) -> dict:
                f"{'they are' if len(affected) != 1 else 'they are'}."
                if affected else ". No applicant is currently in flight.")),
     }
+
+
+def _agent_edges() -> list[tuple[str, str]]:
+    """Agent-level dependency edges, collapsed from the stage graph's own
+    prerequisite edges: A -> B means some stage B owns requires a stage A
+    owns. Walking `requires` rather than hand-drawing a diagram is the same
+    discipline `blast_radius` follows, so the graph can never drift from the
+    enforcement it describes."""
+    edges = set()
+    for s in ALL_STAGES:
+        for req_key in s.requires:
+            req_agent = STAGE_BY_KEY[req_key].agent_id
+            if req_agent != s.agent_id:
+                edges.add((req_agent, s.agent_id))
+    return sorted(edges)
+
+
+def dependency_graph() -> dict:
+    """The static shape of the fleet: which agent's work depends on which
+    other agent's, fulfillment's fan-out into the seven downstream systems
+    `card.activate` is gated on, and the fleet's one delegation edge (dispute
+    acting under servicing's mandate for `account.update`)."""
+    agents = [{"id": aid, "label": AGENT_LABELS.get(aid, aid), "kind": "agent",
+              "owns": [s.key for s in ALL_STAGES if s.agent_id == aid]}
+             for aid in CARD_JOURNEY_AGENTS]
+    downstream = [{"id": f"ds:{key}", "label": DOWNSTREAM_SHORT_LABELS.get(key, key),
+                  "description": desc, "kind": "downstream"}
+                 for key, desc in DOWNSTREAM_SYSTEMS.items()]
+    edges = [{"from": a, "to": b, "kind": "sequence"} for a, b in _agent_edges()]
+    edges += [{"from": "fulfillment-agent", "to": f"ds:{key}", "kind": "provision"}
+             for key in ACTIVATION_REQUIRES]
+    edges.append({"from": "servicing-agent", "to": "dispute-agent", "kind": "delegation"})
+    return {"agents": agents, "downstream": downstream, "edges": edges}
+
+
+def graph_state(control, journeys: Optional[dict] = None) -> dict:
+    """The dependency graph plus, for every agent currently revoked — by an
+    operator's click or by the incident engine's auto-quarantine, both of
+    which land on the same ControlPlane.revoke — the live blast radius the
+    console draws on top of it. The graph is static; the highlight is
+    computed only for the handful of agents actually revoked, so this stays
+    cheap on the once-a-second poll."""
+    graph = dependency_graph()
+    status = control.status()
+    highlights: dict[str, dict] = {}
+    for agent_id in status["revoked"]:
+        br = blast_radius(agent_id, journeys)
+        at_risk_keys = {s["key"] for s in br["owns"]} | {s["key"] for s in br["stalls"]}
+        at_risk_agents = sorted({STAGE_BY_KEY[k].agent_id for k in at_risk_keys})
+        downstream_at_risk = list(ACTIVATION_REQUIRES) if "provision" in at_risk_keys else []
+        # A delegated key dies with its delegator (see Gateway._scope_of): revoking
+        # servicing strands dispute's mandate for account.update even though
+        # dispute owns no stage that requires one servicing owns.
+        mandate_broken = agent_id == "servicing-agent"
+        if mandate_broken and "dispute-agent" not in at_risk_agents:
+            at_risk_agents.append("dispute-agent")
+        highlights[agent_id] = {
+            "agent_id": agent_id,
+            "at_risk_agents": at_risk_agents,
+            "downstream_at_risk": downstream_at_risk,
+            "mandate_broken": mandate_broken,
+            "in_flight": br["in_flight"],
+            "applicants": br["applicants"],
+            "summary": br["summary"],
+            "detail": status["revoked_detail"].get(agent_id, {}),
+        }
+    return graph | {"highlights": highlights}
 
 
 @dataclass

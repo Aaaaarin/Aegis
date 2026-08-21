@@ -125,6 +125,44 @@ function title(s, big, sub) {
   txt(s, sub, { x: M, y: 1.40, w: CW - 1.2, h: 0.32, fontSize: 11, color: INK2, valign: "top", lineSpacing: 15 });
 }
 
+/* ============================================================== SLIDE 0 === */
+{
+  const s = pptx.addSlide();
+  header(s, "CODESTREET 2026  ·  AN AMERICAN EXPRESS HACKATHON");
+
+  const badgeW = 0.9;
+  s.addShape(pptx.ShapeType.roundRect, {
+    x: (W - badgeW) / 2, y: 1.15, w: badgeW, h: badgeW, rectRadius: 0.18,
+    fill: { color: ACC },
+  });
+  txt(s, "✓", { x: (W - badgeW) / 2, y: 1.15, w: badgeW, h: badgeW, fontSize: 34, bold: true, color: "FFFFFF", align: "center", valign: "middle" });
+
+  txt(s, "Aegis", { x: M, y: 2.15, w: CW, h: 1.0, fontSize: 64, bold: true, charSpacing: -1, align: "center", valign: "middle" });
+  txt(s, "Governance control plane for financial agent fleets",
+      { x: M, y: 3.25, w: CW, h: 0.34, fontSize: 15, color: INK2, align: "center", valign: "middle" });
+  txt(s, "Every agent action is allowed, held or denied before it executes.",
+      { x: M, y: 3.64, w: CW, h: 0.30, fontSize: 11, color: INK3, align: "center", valign: "middle" });
+
+  rule(s, M, 4.10, CW);
+
+  eyebrow(s, "BUILT BY", M, 4.32, CW, INK2, 9);
+  const teamCardW = 3.0, teamGap = 0.4, teamY = 4.62, teamH = 1.55;
+  const teamStartX = M + (CW - (teamCardW * 3 + teamGap * 2)) / 2;
+  [
+    ["Aryn", "A"],
+    ["Tanvi", "T"],
+    ["Aryavart", "A"],
+  ].forEach(([name, initial], i) => {
+    const x = teamStartX + i * (teamCardW + teamGap);
+    card(s, x, teamY, teamCardW, teamH, { shadow: { type: "outer", color: "9AA1AD", opacity: 0.14, blur: 10, offset: 2, angle: 90 } });
+    const avatarD = 0.68;
+    const ax = x + teamCardW / 2 - avatarD / 2, ay = teamY + 0.24;
+    s.addShape(pptx.ShapeType.ellipse, { x: ax, y: ay, w: avatarD, h: avatarD, fill: { color: ACC_SOFT }, line: { color: ACC, width: 1 } });
+    txt(s, initial, { x: ax, y: ay, w: avatarD, h: avatarD, fontSize: 22, bold: true, color: ACC, fontFace: MONO, align: "center", valign: "middle" });
+    txt(s, name, { x, y: ay + avatarD + 0.14, w: teamCardW, h: 0.30, fontSize: 16, bold: true, color: INK, align: "center", valign: "middle" });
+  });
+}
+
 /* ============================================================== SLIDE 1 === */
 {
   const s = pptx.addSlide();

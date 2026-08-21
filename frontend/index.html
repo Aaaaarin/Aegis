@@ -178,15 +178,70 @@
       background:var(--scroll-thumb); border-radius:8px; border:1px solid var(--card);
     }
 
+    /* Audit log: same capped, slim-scroll treatment. The header row stays
+       pinned while the body scrolls, since newest is already sorted first
+       (loadAudit orders descending by seq) and the header is how you keep
+       your place in the columns while paging through history. */
+    #auditScroll {
+      max-height:min(60vh, 520px);
+      scrollbar-width:thin;
+      scrollbar-color:var(--scroll-thumb) transparent;
+    }
+    #auditScroll::-webkit-scrollbar { width:6px; height:6px; }
+    #auditScroll::-webkit-scrollbar-track { background:transparent; }
+    #auditScroll::-webkit-scrollbar-thumb {
+      background:var(--scroll-thumb); border-radius:8px; border:1px solid var(--card);
+    }
+    #auditScroll::-webkit-scrollbar-thumb:hover { background:var(--ink-3); }
+    #auditScroll thead th { position:sticky; top:0; background:var(--card); z-index:1; }
+
     /* A value that just changed gets one neutral pulse. Motion means an event,
        and the event here is a real state change the poll just observed. Neutral
        on purpose: color stays reserved for decision outcomes. */
     @keyframes valtick { 0% { background:var(--line); } 100% { background:transparent; } }
     .tick { animation:valtick .9s ease-out; border-radius:4px; }
+
+    /* Agent dependency / blast-radius graph (Fleet). Neutral by default —
+       color is earned, never decorative. Hovering an agent is a colorless
+       "what if" preview (weight only, same rule the governance-alert panel
+       already follows: a preview is not a decision). An actual revoke or
+       auto-quarantine is a real, live consequence and gets the one red the
+       console already uses for REVOKED and the Revoke button, pulsing
+       because a governance console only moves when something happened. */
+    .graph-node rect { fill:var(--card-2); stroke:var(--line); stroke-width:1;
+                       transition:stroke .15s ease, stroke-width .15s ease; }
+    .graph-node text { fill:var(--ink); font-family:"Instrument Sans",ui-sans-serif,system-ui,sans-serif; }
+    .graph-node .graph-node-sub { fill:var(--ink-3); }
+    .graph-node.downstream rect { fill:var(--card); }
+    .graph-node.downstream text { fill:var(--ink-2); }
+    .graph-node.clickable { cursor:pointer; }
+    .graph-node.clickable:focus-visible rect { outline:2px solid var(--accent); outline-offset:2px; }
+    .graph-node.preview rect { stroke:var(--ink-2); stroke-width:2; }
+    .graph-node.at-risk rect, .graph-node.revoked rect {
+      stroke:var(--deny); stroke-width:2; animation:gpulse 1.1s ease-in-out infinite;
+    }
+    .graph-edge { stroke:var(--ink-3); stroke-width:1.5; fill:none;
+                 transition:stroke .15s ease, stroke-width .15s ease; }
+    .graph-edge.delegation { stroke-dasharray:5 4; }
+    .graph-edge.provision { stroke-width:1; opacity:.55; }
+    .graph-edge.preview { stroke:var(--ink-2); stroke-width:2.5; opacity:1; }
+    .graph-edge.at-risk { stroke:var(--deny); stroke-width:2.5; opacity:1;
+                          animation:gpulse 1.1s ease-in-out infinite; }
+    .graph-arrow-neutral { fill:var(--ink-3); }
+    .graph-arrow-preview { fill:var(--ink-2); }
+    .graph-arrow-risk { fill:var(--deny); }
+    @keyframes gpulse { 0%,100% { stroke-opacity:1; } 50% { stroke-opacity:.4; } }
     .drawer { position:fixed; top:0; right:0; height:100%; width:min(520px,92vw); z-index:60;
               background:var(--card); border-left:1px solid var(--line); overflow-y:auto;
               transform:translateX(100%); transition:transform .16s ease; }
     .drawer.open { transform:translateX(0); }
+    /* The decision trace can be opened from inside the agent dossier (a row
+       under "Recent decisions"), never the other way round, so it always has
+       to land above the dossier rather than behind it. DOM order alone put it
+       underneath: #drawer is declared before #agentDrawer and both shared
+       z-index 60, so the later element won stacking ties regardless of which
+       one the operator actually opened last. */
+    #drawer.open { z-index:65; }
     /* The agent card is the way into the dossier, so it has to read as one.
        Border weight only: DESIGN.md keeps color for decision outcomes. The
        `:root` prefix and `!important` are belt and braces from when the card's
@@ -249,28 +304,6 @@
         </span>
       </div>
       <div class="flex items-center gap-4">
-        <div class="relative">
-          <button id="notifBell" class="btn btn-ghost relative" aria-label="Approval notifications" title="Approval notifications">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M6 8a6 6 0 0 1 12 0c0 3.6 1.1 5.6 1.8 6.6.3.4 0 1-.5 1H4.7c-.5 0-.8-.6-.5-1C4.9 13.6 6 11.6 6 8Z"/>
-              <path d="M10 19.5a2 2 0 0 0 4 0"/>
-            </svg>
-            <span id="notifDot" class="hidden absolute top-0.5 right-0.5 w-2.5 h-2.5 rounded-full bg-blue-500 border-2" style="border-color:var(--card)"></span>
-          </button>
-          <div id="notifPanel" class="hidden absolute right-0 w-80 card p-3 z-50" style="top:calc(100% + 8px)">
-            <div class="text-xs font-semibold mb-2" style="color:var(--ink-2)">Pending approvals</div>
-            <div id="notifList" class="space-y-1.5 max-h-72 overflow-y-auto"></div>
-          </div>
-        </div>
-        <button id="themeToggle" class="btn btn-ghost" aria-label="Switch between light and dark theme" title="Switch theme">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <g id="themeIconMoon"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></g>
-            <g id="themeIconSun" class="hidden">
-              <circle cx="12" cy="12" r="4"/>
-              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
-            </g>
-          </svg>
-        </button>
         <div class="text-right leading-tight">
           <div id="whoName" class="text-sm font-semibold"></div>
         </div>
@@ -296,6 +329,30 @@
       <button class="nav-tab" data-nav="reports">Reports</button>
       <button class="nav-tab" data-nav="settings">Settings</button>
       <div class="flex-1"></div>
+      <div class="flex items-center gap-3 py-2">
+        <div class="relative">
+          <button id="notifBell" class="btn btn-ghost relative" aria-label="Approval notifications" title="Approval notifications">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M6 8a6 6 0 0 1 12 0c0 3.6 1.1 5.6 1.8 6.6.3.4 0 1-.5 1H4.7c-.5 0-.8-.6-.5-1C4.9 13.6 6 11.6 6 8Z"/>
+              <path d="M10 19.5a2 2 0 0 0 4 0"/>
+            </svg>
+            <span id="notifDot" class="hidden absolute top-0.5 right-0.5 w-2.5 h-2.5 rounded-full bg-blue-500 border-2" style="border-color:var(--card)"></span>
+          </button>
+          <div id="notifPanel" class="hidden absolute right-0 w-80 card p-3 z-50" style="top:calc(100% + 8px)">
+            <div class="text-xs font-semibold mb-2" style="color:var(--ink-2)">Pending approvals</div>
+            <div id="notifList" class="space-y-1.5 max-h-72 overflow-y-auto"></div>
+          </div>
+        </div>
+        <button id="themeToggle" class="btn btn-ghost" aria-label="Switch between light and dark theme" title="Switch theme">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <g id="themeIconMoon"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></g>
+            <g id="themeIconSun" class="hidden">
+              <circle cx="12" cy="12" r="4"/>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+            </g>
+          </svg>
+        </button>
+      </div>
     </div>
   </nav>
 
@@ -319,7 +376,6 @@
     <section class="col-span-12">
       <div class="card px-6 py-4 flex flex-wrap items-center gap-3">
         <span class="card-title mr-2">Live traffic</span>
-        <span class="text-sm" style="color:var(--ink-3)">Explore customer-agent interaction through a live application</span>
         <div class="flex-1"></div>
         <span id="demoNote" class="text-sm" style="color:var(--ink-2)"></span>
         <button id="startAppBtn" class="btn btn-ghost px-4 py-2 text-sm">Start an application</button>
@@ -425,6 +481,32 @@
       </div>
     </section>
 
+    <!-- Agent dependency / blast-radius graph. The same prerequisite edges
+         journey.blast_radius already walks for the dossier's "Blast radius"
+         section, drawn once instead of only narrated. Neutral until an agent
+         is actually revoked or auto-quarantined, at which point the real
+         downstream reach and the applicants it stalls light up live. -->
+    <section class="col-span-12">
+      <div class="card p-6">
+        <div class="flex items-baseline justify-between mb-3">
+          <h2 class="card-title">Agent dependency and blast-radius graph</h2>
+          <span class="text-xs" style="color:var(--ink-3)">hover an agent to preview · revoke or quarantine to see it live</span>
+        </div>
+        <div class="overflow-x-auto">
+          <!-- The layout puts the outermost downstream cards at x 60 and 900,
+               and a 128-wide card centred there reaches -4 and 964, so a
+               0..960 box shaved a few pixels off both outer borders. Most
+               visible exactly when it matters: those borders go red and pulse
+               when fulfillment is revoked. Widened symmetrically instead of
+               moving the nodes, which would have cost the even 140px spacing
+               across the downstream row. -->
+          <svg id="depGraph" viewBox="-16 0 992 400" style="min-width:760px; width:100%; height:auto"></svg>
+        </div>
+        <div id="graphLegend" class="flex flex-wrap gap-x-5 gap-y-1.5 mt-3 text-xs" style="color:var(--ink-3)"></div>
+        <div id="graphStall" class="mt-4 hidden"></div>
+      </div>
+    </section>
+
     <!-- Fleet economics. The console's other panels all answer "was this
          action allowed". This one answers "is this agent worth running", and
          it is the only place in the stack that can, because the PEP is the
@@ -527,7 +609,7 @@
           </div>
         </div>
         <div id="verifyResult" class="text-sm mb-3"></div>
-        <div class="overflow-x-auto">
+        <div id="auditScroll" class="overflow-x-auto overflow-y-auto">
           <table class="data w-full text-[13px] mono">
             <thead class="text-left" style="color:var(--ink-3)">
               <tr>

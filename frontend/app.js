@@ -698,6 +698,7 @@ async function refresh() {
   }
 
   renderAgents(s.agents);
+  renderDependencyGraph(s);
   renderEconomics(s.economics, s.economic_flags);
   renderPending(s.pending, s.server_time);
   renderNotifBell(s.pending);
@@ -712,6 +713,21 @@ async function refresh() {
   if (document.activeElement.id !== "cfgBurst") $("cfgBurst").value = s.config.deny_burst_threshold;
   if (document.activeElement.id !== "cfgHitl") $("cfgHitl").checked = s.config.hitl_enabled;
 
+  refreshAuditIfIdle();
+}
+
+// The audit table holds up to 500 rows and is rebuilt from scratch, so
+// reloading it on every poll tick throws away whatever the operator was
+// doing with it: a scroll into history snaps back to the top once a second,
+// and a selected hash never survives long enough to be read aloud. Reload it
+// only when it is the visible view and the reader is sitting at the top,
+// where a rebuild is invisible. Verify, tamper and the filter still call
+// loadAudit directly, so an explicit action is never deferred.
+function refreshAuditIfIdle() {
+  const panel = document.querySelector('[data-view="audit"]');
+  if (!panel || panel.classList.contains("hidden")) return;
+  const scroller = $("auditScroll");
+  if (scroller && scroller.scrollTop > 0) return;
   loadAudit();
 }
 
@@ -812,6 +828,290 @@ function renderAgents(agents) {
   addCard.appendChild(label);
   addCard.onclick = openAddAgentModal;
   host.appendChild(addCard);
+}
+
+// ------------------------------------------------------- dependency graph
+// The same prerequisite edges journey.blast_radius already walks for the
+// dossier, drawn once as a DAG instead of only narrated (backend:
+// journey.dependency_graph / journey.graph_state, served on /admin/state as
+// `graph`). Hovering an agent is a colorless "what if" preview — weight
+// only, never color, the same rule the governance-alert panels already
+// follow because nothing has actually happened yet. An agent that is really
+// revoked or auto-quarantined gets the one red the console already uses for
+// the REVOKED tag and the Revoke button, computed live from real journeys.
+const GRAPH_LAYOUT = {
+  "application-agent": [100, 70], "decisioning-agent": [290, 70],
+  "fulfillment-agent": [480, 70], "servicing-agent": [670, 70],
+  "billpay-agent": [860, 70], "dispute-agent": [670, 230],
+  "ds:card_production": [60, 340], "ds:network_provisioning": [200, 340],
+  "ds:credit_line_loaded": [340, 340], "ds:wallet_token": [480, 340],
+  "ds:rewards_enrollment": [620, 340], "ds:statement_cycle": [760, 340],
+  "ds:fraud_profile": [900, 340],
+};
+const SVG_NS = "http://www.w3.org/2000/svg";
+let graphHoverId = null;
+// Rebuilding the SVG while the pointer is inside it removes the very node the
+// pointer is on, which makes the browser fire mouseleave, then mouseenter on
+// whatever replaced it. Doing that from both the hover handler and the
+// once-a-second poll made the preview flicker and could chase its own tail.
+// So hovering never rebuilds anything (applyGraphHover only moves classes),
+// and a poll that lands mid-hover parks its state here for the moment the
+// pointer leaves.
+let graphPending = null;
+let graphLast = null;
+let graphSig = null;
+
+function svgEl(tag, attrs) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs || {})) node.setAttribute(k, v);
+  return node;
+}
+
+// Forward reachability from one node, following the same edges the operator
+// is about to break. A delegated key only dies when its delegator is
+// revoked directly, not when the delegator is merely stalled two hops
+// upstream, so a delegation edge only counts when this node is its source.
+function graphReachableFrom(originId, edges) {
+  const adj = {};
+  for (const e of edges) {
+    if (e.kind === "delegation" && e.from !== originId) continue;
+    (adj[e.from] ||= []).push(e.to);
+  }
+  const seen = new Set([originId]);
+  const queue = [originId];
+  while (queue.length) {
+    const cur = queue.shift();
+    for (const next of (adj[cur] || [])) {
+      if (!seen.has(next)) { seen.add(next); queue.push(next); }
+    }
+  }
+  return seen;
+}
+
+function renderDependencyGraph(s) {
+  const svg = $("depGraph");
+  const graph = s.graph;
+  if (!svg || !graph) return;
+  // Mid-hover: hold the picture still and take this state on the way out, so
+  // a revoke landing under the pointer is at most a one-second wait for the
+  // drawing. The stall panel underneath is not what the pointer is on, so it
+  // keeps updating live.
+  if (graphHoverId) {
+    graphPending = s;
+    renderGraphStall(Object.values(graph.highlights || {}), graph);
+    return;
+  }
+  graphLast = s;
+
+  // The drawing only changes when a revocation does, but the poll calls this
+  // once a second. Rebuilding regardless restarted the at-risk pulse on every
+  // tick, so a quarantined agent stuttered instead of pulsing for the rest of
+  // a run. Redraw on a real change; otherwise leave the SVG alone and just
+  // refresh the text underneath, which does move every tick.
+  const sig = JSON.stringify([
+    s.agents.filter((a) => a.revoked).map((a) => a.agent_id).sort(),
+    Object.values(graph.highlights || {}).map((h) => [h.agent_id, h.at_risk_agents,
+                                                      h.downstream_at_risk, h.mandate_broken]),
+  ]);
+  if (sig === graphSig && svg.childElementCount) {
+    renderGraphStall(Object.values(graph.highlights || {}), graph);
+    return;
+  }
+  graphSig = sig;
+  clear(svg);
+
+  const isDS = (id) => id.startsWith("ds:");
+  const halfW = (id) => (isDS(id) ? 64 : 75);
+  const halfH = (id) => (isDS(id) ? 20 : 27);
+  const posOf = (id) => GRAPH_LAYOUT[id] || [480, 200];
+  const edgeKey = (from, to) => `${from}>${to}`;
+
+  const revokedIds = new Set(s.agents.filter((a) => a.revoked).map((a) => a.agent_id));
+  const highlights = Object.values(graph.highlights || {});
+  // Union of every live blast radius on screen right now, in case more than
+  // one agent is down at once (an operator's click plus an unrelated
+  // incident's auto-quarantine, for instance).
+  const atRiskNodes = new Set();
+  const atRiskEdges = new Set();
+  for (const h of highlights) {
+    const reach = new Set([h.agent_id, ...h.at_risk_agents,
+                           ...h.downstream_at_risk.map((k) => "ds:" + k)]);
+    for (const id of reach) atRiskNodes.add(id);
+    for (const e of graph.edges) {
+      if (reach.has(e.from) && reach.has(e.to)) atRiskEdges.add(edgeKey(e.from, e.to));
+    }
+  }
+
+  const previewNodes = graphHoverId ? graphReachableFrom(graphHoverId, graph.edges) : null;
+  const previewEdges = new Set();
+  if (previewNodes) {
+    for (const e of graph.edges) {
+      if (previewNodes.has(e.from) && previewNodes.has(e.to)) previewEdges.add(edgeKey(e.from, e.to));
+    }
+  }
+
+  const defs = svgEl("defs", {});
+  const marker = (id, cls) => {
+    const m = svgEl("marker", { id, viewBox: "0 0 10 10", refX: "9", refY: "5",
+                                markerWidth: "7", markerHeight: "7", orient: "auto-start-reverse" });
+    m.appendChild(svgEl("path", { d: "M0,0L10,5L0,10z", class: cls }));
+    defs.appendChild(m);
+  };
+  marker("gArrowN", "graph-arrow-neutral");
+  marker("gArrowP", "graph-arrow-preview");
+  marker("gArrowR", "graph-arrow-risk");
+  svg.appendChild(defs);
+
+  // ---- edges first, so node rectangles paint over their endpoints ----
+  for (const e of graph.edges) {
+    const [x1, y1] = posOf(e.from), [x2, y2] = posOf(e.to);
+    const key = edgeKey(e.from, e.to);
+    const risk = atRiskEdges.has(key);
+    const preview = !risk && previewEdges.has(key);
+    let cls = "graph-edge " + e.kind;
+    if (risk) cls += " at-risk"; else if (preview) cls += " preview";
+    const markerId = risk ? "gArrowR" : preview ? "gArrowP" : "gArrowN";
+    let d;
+    if (y1 === y2 && !isDS(e.from) && !isDS(e.to)) {
+      d = `M${x1 + halfW(e.from) + 4},${y1} L${x2 - halfW(e.to) - 4},${y2}`;
+    } else {
+      const startY = y1 + halfH(e.from), endY = y2 - halfH(e.to);
+      const midY = (startY + endY) / 2;
+      d = `M${x1},${startY} C${x1},${midY} ${x2},${midY} ${x2},${endY}`;
+    }
+    svg.appendChild(svgEl("path", { d, class: cls, "marker-end": `url(#${markerId})`,
+                                    "data-edge": key }));
+  }
+
+  // ---- nodes ----
+  for (const n of [...graph.agents, ...graph.downstream]) {
+    const [cx, cy] = posOf(n.id);
+    const isDown = n.kind === "downstream";
+    const w = isDown ? 128 : 150, h = isDown ? 40 : 54;
+    const revoked = revokedIds.has(n.id);
+    const atRisk = atRiskNodes.has(n.id);
+    const previewed = !revoked && !atRisk && previewNodes && previewNodes.has(n.id);
+    let cls = "graph-node" + (isDown ? " downstream" : " clickable");
+    if (revoked) cls += " revoked"; else if (atRisk) cls += " at-risk"; else if (previewed) cls += " preview";
+    const g = svgEl("g", { class: cls, "data-node": n.id,
+                           transform: `translate(${cx - w / 2},${cy - h / 2})` });
+    g.appendChild(svgEl("rect", { width: w, height: h, rx: isDown ? 8 : 10 }));
+    const text = svgEl("text", { x: w / 2, y: isDown ? h / 2 + 4 : h / 2 - 2,
+                                 "text-anchor": "middle",
+                                 "font-size": isDown ? 11 : 13,
+                                 "font-weight": isDown ? 500 : 600 });
+    text.textContent = n.label;
+    g.appendChild(text);
+    if (!isDown) {
+      const sub = svgEl("text", { x: w / 2, y: h / 2 + 16, "text-anchor": "middle",
+                                  "font-size": 10, class: "graph-node-sub" });
+      sub.textContent = revoked ? "revoked" : atRisk ? "stalled" : n.id.replace("-agent", "");
+      g.appendChild(sub);
+    }
+    const title = svgEl("title", {});
+    title.textContent = isDown ? n.description : `${n.label} · click for the dossier`;
+    g.appendChild(title);
+    if (!isDown) {
+      g.tabIndex = 0;
+      g.setAttribute("role", "button");
+      g.setAttribute("aria-label", `Open the dossier for ${n.label}`);
+      g.onclick = () => openAgentDrawer(n.id);
+      g.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openAgentDrawer(n.id); } };
+      g.onmouseenter = () => applyGraphHover(n.id);
+      g.onmouseleave = () => applyGraphHover(null);
+      // Keyboard reaches the same preview: tabbing the graph should tell the
+      // same story as the mouse, not just open dossiers.
+      g.onfocus = () => applyGraphHover(n.id);
+      g.onblur = () => applyGraphHover(null);
+    }
+    svg.appendChild(g);
+  }
+
+  renderGraphLegend();
+  renderGraphStall(highlights, graph);
+}
+
+// The "what if I revoked this" preview, applied by moving classes on the
+// nodes and edges already on screen. Nothing is created or destroyed, so the
+// pointer never loses the element it is on and the preview cannot flicker.
+// A node that is really revoked or really stalled keeps that state: a live
+// consequence outranks a hypothetical one, which is also why preview is
+// weight-only and red is reserved for what actually happened.
+function applyGraphHover(id) {
+  const svg = $("depGraph");
+  if (!svg || !graphLast || !graphLast.graph) return;
+  graphHoverId = id;
+  const edges = graphLast.graph.edges;
+  const nodes = id ? graphReachableFrom(id, edges) : new Set();
+  const keys = new Set();
+  if (id) {
+    for (const e of edges) {
+      if (nodes.has(e.from) && nodes.has(e.to)) keys.add(`${e.from}>${e.to}`);
+    }
+  }
+  for (const g of svg.querySelectorAll("[data-node]")) {
+    const live = g.classList.contains("revoked") || g.classList.contains("at-risk");
+    g.classList.toggle("preview", !live && nodes.has(g.getAttribute("data-node")));
+  }
+  for (const p of svg.querySelectorAll("[data-edge]")) {
+    const live = p.classList.contains("at-risk");
+    const on = !live && keys.has(p.getAttribute("data-edge"));
+    p.classList.toggle("preview", on);
+    if (!live) p.setAttribute("marker-end", on ? "url(#gArrowP)" : "url(#gArrowN)");
+  }
+  // A poll that arrived while the pointer was inside now gets its turn.
+  if (!id && graphPending) {
+    const pending = graphPending;
+    graphPending = null;
+    renderDependencyGraph(pending);
+  }
+}
+
+function renderGraphLegend() {
+  const host = $("graphLegend");
+  if (host.childElementCount) return;          // static shape, build once
+  const row = (mark, label) => {
+    const span = el("span", "inline-flex items-center gap-1.5");
+    span.appendChild(el("span", "mono", mark));
+    span.appendChild(el("span", "", label));
+    host.appendChild(span);
+  };
+  row("—", "sequence: one agent's work gates the next");
+  row("- -", "delegated key: dispute acts under servicing's mandate");
+  row("···", "provisioning fan-out to the seven downstream systems");
+  const risk = el("span", "inline-flex items-center gap-1.5");
+  const dot = el("span", "inline-block w-2 h-2 rounded-full");
+  dot.style.background = "var(--deny)";
+  risk.appendChild(dot);
+  risk.appendChild(el("span", "", "revoked or stalled by it, live"));
+  host.appendChild(risk);
+}
+
+function renderGraphStall(highlights, graph) {
+  const host = $("graphStall");
+  clear(host);
+  if (!highlights.length) { host.classList.add("hidden"); return; }
+  host.classList.remove("hidden");
+  const labelOf = Object.fromEntries(graph.agents.map((a) => [a.id, a.label]));
+  for (const h of highlights) {
+    const box = el("div", "border-l-2 pl-3 py-2 mb-2");
+    box.style.borderColor = "var(--deny)";
+    box.appendChild(el("div", "text-sm font-semibold", labelOf[h.agent_id] || h.agent_id));
+    box.appendChild(el("div", "text-sm mt-0.5", h.summary));
+    if (h.mandate_broken) {
+      box.appendChild(el("div", "text-xs mt-1",
+        "Dispute's delegated key for account.update dies with it too — the dashed edge."));
+    }
+    if (h.applicants.length) {
+      const shown = h.applicants.slice(0, 6)
+        .map((a) => `${a.applicant} stalled at ${a.blocked_on[0]}`).join(" · ");
+      const more = h.applicants.length > 6 ? ` · +${h.applicants.length - 6} more` : "";
+      const list = el("div", "text-xs mt-1.5 mono", shown + more);
+      list.style.color = "var(--ink-2)";
+      box.appendChild(list);
+    }
+    host.appendChild(box);
+  }
 }
 
 function openAddAgentModal() {
@@ -1425,7 +1725,7 @@ async function loadAudit() {
   let records;
   const filter = $("auditFilter").value;
   try {
-    records = await api(`/audit?limit=14${filter ? `&event_type=${encodeURIComponent(filter)}` : ""}`);
+    records = await api(`/audit?limit=500${filter ? `&event_type=${encodeURIComponent(filter)}` : ""}`);
   } catch { return; }
   const body = $("auditBody");
   clear(body);

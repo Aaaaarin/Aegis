@@ -47,7 +47,8 @@ from downstream import DownstreamRegistry
 from economics import EconomicsEngine
 from fx import FXTable, RateSource
 from gateway import Gateway
-from journey import (DEFAULT_DISPUTE, DEFAULT_LINE, JourneyEngine, blast_radius)
+from journey import (DEFAULT_DISPUTE, DEFAULT_LINE, JourneyEngine, blast_radius,
+                    graph_state)
 from incidents import IncidentEngine
 from ledger import Ledger
 from models import (ActionRequest, ActorType, EventType, GovernanceConfig,
@@ -1033,6 +1034,10 @@ def admin_state() -> dict:
         # behind the dossier endpoint so the once-a-second poll stays small.
         "economics": S.economics.fleet_totals(),
         "economic_flags": S.economics.flags(S.policies),
+        # The agent dependency / blast-radius graph. Static shape plus a live
+        # highlight for whichever agents are revoked right now (operator click
+        # or auto-quarantine alike) — see journey.graph_state.
+        "graph": graph_state(S.control, S.journeys.journeys),
         "server_time": time.time(),
     }
 

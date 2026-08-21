@@ -12,8 +12,12 @@ action is permitted, within budget, and low-risk, then records the decision in a
 > the bad action never happens.
 
 📄 Full docs: [architecture](docs/ARCHITECTURE.md) ·
-[NIST AI RMF mapping](docs/NIST-mapping.md) ·
-[presentation storyboard](docs/deck-outline.md)
+[NIST AI RMF mapping](docs/NIST-mapping.md)
+
+📦 This archive is the runnable prototype: the server, the two screens, the
+agent workers, and the documents you need to run and assess them. The design
+system, the user guide, the presentation storyboard, the deployment manifests
+and the 245-test suite live in the project repository, not here.
 
 ---
 
@@ -143,7 +147,7 @@ the kill switch, a revocation or a consumed cap.
   including a payment already held for approval.
 - **Auditability:** whole-log hash verification; a simulated tamper is detected
   and localized to the exact sequence number.
-- **Enforcement accuracy:** 233 automated tests, including an adversarial suite
+- **Enforcement accuracy:** 245 automated tests, including an adversarial suite
   that replays twelve demonstrated enforcement bypasses, two audit defects and
   four state-durability defects and asserts each one is closed, plus a journey
   suite covering stage sequencing, readiness and the hold-resume path, an
@@ -151,8 +155,11 @@ the kill switch, a revocation or a consumed cap.
   the real agent runtime end-to-end through the gateway (claim a task, act, and
   record the governed outcome), and a signed-identity suite that probes the
   Ed25519 path one bypass at a time (tampered body, forged key, nonce replay,
-  stale timestamp, revoked key, over-scope delegation). A further seven Postgres-parity tests run against
-  a real database when `AEGIS_TEST_PG_URL` is set.
+  stale timestamp, revoked key, over-scope delegation), and a graph suite that
+  holds the console's dependency drawing to the same prerequisite edges the
+  enforcement walks, so the picture cannot drift from what is enforced. A
+  further seven Postgres-parity tests run against a real database when
+  `AEGIS_TEST_PG_URL` is set.
 
 ## What happens when Aegis is down
 
@@ -171,8 +178,13 @@ run.bat                       # Windows  (or: cd backend && python -m uvicorn ma
 ```
 
 Open **http://127.0.0.1:8000** and sign in. Six demo personas ship with the
-fleet; start as `ops` / `ops123` (fleet operator). The full matrix is in the
-[user guide](user_guide.md). Copy `.env.example` to `.env` and set `AEGIS_SECRET`
+fleet; start as `ops` / `ops123` (fleet operator). The rest are `risk` /
+`risk123` (risk and controls), `approver` / `approve123` (finance approver),
+`owner` / `owner123` (agent platform), `auditor` / `audit123` (internal audit)
+and `admin` / `aegis123` (break-glass). Separation of duties is real and
+enforced server-side: the operator who can stop the fleet cannot release held
+money, and the approver who releases money cannot stop the fleet. Write
+`AEGIS_SECRET` into a `.env` file at the repository root
 for anything beyond a local demo; on a plain local run it defaults to SQLite and
 a development pepper.
 
@@ -185,7 +197,6 @@ inline fallback, launch the worker fleet in a second terminal:
 python agents/fleet.py        # one worker per agent, each with its own token
 python agents/worker.py servicing-agent   # or a single agent
 python agents/rogue.py        # prompt-injected servicing agent — $0 out, $720 frozen, then quarantined
-python -m pytest tests/ -q    # 233 tests (7 Postgres-parity tests skip without a DSN)
 ```
 
 Set `ANTHROPIC_API_KEY` before launching the fleet and each worker reasons with
@@ -251,9 +262,14 @@ that were stubs in the hackathon build are now the production piece:
 | Demo operator credentials | Roadmap: the bank's IdP (SSO/OIDC) behind the same role matrix. |
 | Single gateway worker | Roadmap: gateway fleet behind a load balancer. |
 
-The roadmap items are written up with their reasoning in [TODOS.md](TODOS.md).
+The roadmap items are written up with their reasoning in the project backlog.
 
 ## Repo layout
+
+The three directories below are what this archive ships, alongside the two
+write-ups in `docs/`. The rest of the layout (`tests/`, the deployment
+manifests) is listed so the shape of the project is legible; those files live
+in the repository.
 
 ```
 backend/   gateway (PEP) + policy + spend + control + audit + risk + identity
@@ -265,6 +281,6 @@ agents/    real worker runtime (Claude tool-use loop) + fleet launcher
 frontend/  operator console (index.html + app.js), customer screen
            (journey.html + journey.js), vendored assets
 tests/     enforcement + adversarial + identity/RBAC + journey + economics
-           + worker end-to-end + Postgres parity + FX
+           + dependency graph + worker end-to-end + Postgres parity + FX
 Dockerfile, render.yaml, .env.example   deployment
 ```

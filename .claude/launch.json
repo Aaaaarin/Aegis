@@ -4,8 +4,9 @@
     {
       "name": "aegis",
       "runtimeExecutable": "python",
-      "runtimeArgs": ["-m", "uvicorn", "main:app", "--host", "127.0.0.1", "--port", "8000", "--app-dir", "backend"],
-      "port": 8000
+      "runtimeArgs": ["backend/_devserver.py"],
+      "port": 8000,
+      "autoPort": true
     }
   ]
 }
