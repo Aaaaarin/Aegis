@@ -53,11 +53,11 @@ TOKENS_FILE = Path(__file__).with_name("agent_tokens.json")
 # production practice; the point they demonstrate is the role matrix, which is
 # real. Override at deploy time via AEGIS_SECRET plus a real user store.
 DEMO_OPERATORS: list[tuple[str, str, str, Role]] = [
-    ("ops", "ops123", "Dana Okafor · Fleet Operator", Role.FLEET_OPERATOR),
-    ("risk", "risk123", "Priya Raman · Risk & Controls", Role.RISK_OFFICER),
-    ("approver", "approve123", "Marco Silva · Finance Approver", Role.APPROVER),
-    ("owner", "owner123", "Sam Iyer · Agent Platform", Role.AGENT_OWNER),
-    ("auditor", "audit123", "Lena Fischer · Internal Audit", Role.AUDITOR),
+    ("ops", "ops123", "Fleet Operator", Role.FLEET_OPERATOR),
+    ("risk", "risk123", "Risk & Controls", Role.RISK_OFFICER),
+    ("approver", "approve123", "Finance Approver", Role.APPROVER),
+    ("owner", "owner123", "Agent Platform", Role.AGENT_OWNER),
+    ("auditor", "audit123", "Internal Audit", Role.AUDITOR),
     ("admin", "aegis123", "Break-Glass Admin", Role.ADMIN),
 ]
 
@@ -228,7 +228,18 @@ def seed_config() -> GovernanceConfig:
     # cardmember with no payment history should reach a human, and at 75 it did
     # not. Raising the bar on HITL is a product decision, so it lives in the seed
     # where a risk officer can see and change it, not buried in the scorer.
-    return GovernanceConfig(fleet_daily_cap=3_000_000, risk_threshold=65, hitl_enabled=True)
+    #
+    # credit.provisional is also listed in signoff_actions: risk scoring alone
+    # made this reachable-but-not-reliable. The novel_counterparty factor stops
+    # firing once a counterparty is "established" (enough prior payments, value
+    # and age), and a demo cardmember who has been through the journey a few
+    # times legitimately earns that — at which point the same dispute that used
+    # to score 71 scores 44 and goes straight to ALLOW. A customer-reported
+    # dispute crediting money before an investigation concludes should reach a
+    # human every time, not only the first few, so it is pinned as irreversible
+    # rather than left to a score that relationship history can wear down.
+    return GovernanceConfig(fleet_daily_cap=3_000_000, risk_threshold=65, hitl_enabled=True,
+                            signoff_actions=["credit.provisional"])
 
 
 def seed_accounts() -> list[Account]:

@@ -166,18 +166,6 @@
     .pulse-halt { animation:ph 1.1s ease-in-out infinite; }
     @keyframes ph { 0%,100%{opacity:1} 50%{opacity:.55} }
 
-    /* Backend writes: the same slim scroll treatment as the feed. */
-    #syslog {
-      max-height:280px;
-      scrollbar-width:thin;
-      scrollbar-color:var(--scroll-thumb) transparent;
-    }
-    #syslog::-webkit-scrollbar { width:6px; }
-    #syslog::-webkit-scrollbar-track { background:transparent; }
-    #syslog::-webkit-scrollbar-thumb {
-      background:var(--scroll-thumb); border-radius:8px; border:1px solid var(--card);
-    }
-
     /* Audit log: same capped, slim-scroll treatment. The header row stays
        pinned while the body scrolls, since newest is already sorted first
        (loadAudit orders descending by seq) and the header is how you keep
@@ -378,6 +366,8 @@
         <span class="card-title mr-2">Live traffic</span>
         <div class="flex-1"></div>
         <span id="demoNote" class="text-sm" style="color:var(--ink-2)"></span>
+        <select id="rogueAgentSelect" class="field px-3 py-2 text-sm mono"></select>
+        <button id="rogueBtn" class="btn px-4 py-2 text-sm text-white" style="background:var(--deny)">Make agent rogue</button>
         <button id="startAppBtn" class="btn btn-ghost px-4 py-2 text-sm">Start an application</button>
         <a href="/journey" target="_blank" rel="noopener"
            class="btn btn-solid px-4 py-2 text-sm">Open customer screen</a>
@@ -446,23 +436,6 @@
           <h2 class="card-title">Live action feed</h2>
         </div>
         <div id="feed" class="flex-1 overflow-y-auto space-y-1.5 pr-1 text-sm"></div>
-      </div>
-    </section>
-
-    <!-- The raw system activity behind the feed. The feed says what was
-         decided; this says what each decision physically wrote: task queue
-         rows, audit chain appends with their hash, ledger postings with the
-         balances they left. Nothing here is narrated; it is the change. -->
-    <section class="col-span-12">
-      <div class="card p-6">
-        <div class="flex items-baseline justify-between mb-5">
-          <h2 class="card-title">Backend writes</h2>
-          <span class="text-xs" style="color:var(--ink-3)">the database changes behind each decision, live</span>
-        </div>
-        <div id="syslog" class="overflow-y-auto space-y-1 pr-1 text-[12px] mono"></div>
-        <div id="syslogEmpty" class="text-sm" style="color:var(--ink-3)">
-          Waiting for traffic.
-        </div>
       </div>
     </section>
   </div><!-- /overview -->
@@ -606,6 +579,7 @@
             <button id="exportJsonBtn" class="btn btn-ghost px-4 py-2 text-sm">Export JSON</button>
             <button id="exportCsvBtn" class="btn btn-ghost px-4 py-2 text-sm">Export CSV</button>
             <button id="tamperBtn" class="btn btn-ghost px-4 py-2 text-sm">Simulate tamper</button>
+            <button id="untamperBtn" class="btn btn-ghost px-4 py-2 text-sm">Clear tamper</button>
           </div>
         </div>
         <div id="verifyResult" class="text-sm mb-3"></div>
@@ -837,10 +811,6 @@
       </div>
     </div>
   </div>
-
-  <footer class="text-center text-xs py-8" style="color:var(--ink-3)">
-    Aegis · Amex Hackathon 2026 · in-process PDP (OPA/Cedar-swappable) · <span id="footDb">hash-chained audit store</span> · assets served locally
-  </footer>
 
   <script src="/app.js"></script>
 </body>

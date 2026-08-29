@@ -28,6 +28,14 @@ class ControlPlane:
         self._halt_reason: str = ""
         self._halted_by: str = ""
         self._revoked: dict[str, dict] = {}
+        # Rogue is a lighter mark than revocation: the agent keeps its keys and
+        # its authority, but the journey engine substitutes an off-policy action
+        # for whatever that agent was about to do, so the demo shows a fleet
+        # catching a compromised agent mid-flight rather than a key being pulled
+        # in advance. Memory-only and cleared on every reload, the same as a
+        # scenario run — it is a rehearsal toggle, not a durable governance
+        # record like a revocation.
+        self._rogue: dict[str, dict] = {}
         if store is not None:
             self.reload()
 
@@ -40,6 +48,7 @@ class ControlPlane:
         self._halt_reason = state["halt_reason"]
         self._halted_by = state.get("halted_by", "")
         self._revoked = state["revoked"]
+        self._rogue = {}
 
     # -- emergency stop ----------------------------------------------------
     def emergency_stop(self, reason: str = "operator emergency stop",
@@ -112,6 +121,21 @@ class ControlPlane:
     def revocation_reason(self, agent_id: str) -> str:
         return self._revoked.get(agent_id, {}).get("reason", "")
 
+    # -- rogue agent (demo) -------------------------------------------------
+    def make_rogue(self, agent_id: str, by: str = "operator", reason: str = "") -> None:
+        with self._lock:
+            self._rogue[agent_id] = {"at": time.time(), "by": by, "reason": reason}
+
+    def clear_rogue(self, agent_id: str) -> None:
+        with self._lock:
+            self._rogue.pop(agent_id, None)
+
+    def is_rogue(self, agent_id: str) -> bool:
+        return agent_id in self._rogue
+
+    def rogue_reason(self, agent_id: str) -> str:
+        return self._rogue.get(agent_id, {}).get("reason", "")
+
     # -- status for dashboard ---------------------------------------------
     def status(self) -> dict:
         return {
@@ -121,4 +145,6 @@ class ControlPlane:
             "halted_by": self._halted_by,
             "revoked": sorted(self._revoked),
             "revoked_detail": {k: dict(v) for k, v in self._revoked.items()},
+            "rogue": sorted(self._rogue),
+            "rogue_detail": {k: dict(v) for k, v in self._rogue.items()},
         }

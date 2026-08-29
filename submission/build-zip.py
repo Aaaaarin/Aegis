@@ -38,8 +38,10 @@ OUT = REPO / "submission" / "aegis-prototype.zip"
 # Entry points and the two documents you need to drive them.
 ENTRY = [
     "run.bat",              # gateway + API + both screens, one command
+    "run.sh",               # the same, for a judge on a Mac
     "run-fleet.bat",        # the real agent workers, second terminal
     "requirements.txt",
+    "START.md",             # first file to open: prerequisites and both runners
     "README.md",            # what it is and how to run it
     "DEMO.md",              # the run of show
 ]
@@ -120,6 +122,11 @@ def main() -> int:
     with zipfile.ZipFile(OUT, "w", zipfile.ZIP_DEFLATED) as z:
         for path in sorted(paths):
             z.write(REPO / path, path)
+            # The archive is built on Windows, which has no execute bit to
+            # copy, so run.sh would arrive on a judge's Mac unrunnable. Stamp
+            # the mode into the entry instead of asking them to chmod it.
+            if path.endswith(".sh"):
+                z.getinfo(path).external_attr = (0o100755 << 16)
 
     print(f"[build-zip] {OUT.relative_to(REPO)}: {len(paths)} files, "
           f"{OUT.stat().st_size / 1024:.0f} KB")

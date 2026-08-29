@@ -1007,6 +1007,8 @@ def _agents_summary() -> list[dict]:
             "sod_conflicts": p.sod_conflicts,
             "revoked": S.control.is_revoked(aid),
             "revoke_reason": S.control.revocation_reason(aid),
+            "rogue": S.control.is_rogue(aid),
+            "rogue_reason": S.control.rogue_reason(aid),
             "daily_spent": S.spend.agent_spent(aid),
             "mcc_spent": S.spend.agent_mcc_spent(aid),
             "policy_version": p.version,
@@ -1383,6 +1385,37 @@ async def restore(agent_id: str, body: StopBody,
     return {"ok": True, "restored": agent_id}
 
 
+@app.post("/admin/agent/{agent_id}/make-rogue")
+async def make_rogue(agent_id: str, body: StopBody,
+                     principal: Principal = Depends(requires(auth_mod.P_CONTROL_REVOKE))):
+    """Demo control: mark one agent rogue. Unlike revoke, its keys and its
+    authority are untouched — the next stage it owns in a live journey
+    substitutes an off-policy action for the real one (see journey.py), and the
+    same enforcement path that governs every other action refuses it."""
+    if agent_id not in S.policies:
+        raise HTTPException(status_code=404, detail="unknown agent")
+    S.control.make_rogue(agent_id, by=principal.id, reason=body.reason.strip())
+    _audit_operator(principal, event_type=EventType.CONTROL, agent_id=agent_id,
+                    action="agent.make_rogue",
+                    reason=(f"{agent_id} marked rogue by {principal.id}: "
+                            f"{body.reason.strip() or 'demo trigger'}"))
+    await ws_manager.broadcast({"type": "control", "data": {"event": "agent_rogue",
+                                                            "agent_id": agent_id}})
+    return {"ok": True, "agent_id": agent_id, "rogue": True}
+
+
+@app.post("/admin/agent/{agent_id}/clear-rogue")
+async def clear_rogue(agent_id: str, body: StopBody,
+                      principal: Principal = Depends(requires(auth_mod.P_CONTROL_REVOKE))):
+    S.control.clear_rogue(agent_id)
+    _audit_operator(principal, event_type=EventType.CONTROL, agent_id=agent_id,
+                    action="agent.clear_rogue",
+                    reason=f"{agent_id} cleared of the rogue mark by {principal.id}")
+    await ws_manager.broadcast({"type": "control", "data": {"event": "agent_rogue_cleared",
+                                                            "agent_id": agent_id}})
+    return {"ok": True, "agent_id": agent_id, "rogue": False}
+
+
 # ---- incidents -----------------------------------------------------------
 @app.get("/admin/incidents")
 async def list_incidents(status: Optional[str] = None,
@@ -1622,19 +1655,43 @@ async def audit_export(format: str = "json", frm: Optional[float] = Query(None, 
         headers={"Content-Disposition": f'attachment; filename="aegis-audit-{stamp}.json"'})
 
 
+class TamperBody(BaseModel):
+    seq: Optional[int] = None
+
+
 @app.post("/admin/audit/tamper")
-async def audit_tamper(principal: Principal = Depends(requires(auth_mod.P_DEMO))):
-    """Demo: corrupt the last ALLOW record so integrity verification catches it.
-    Exists only when demo_mode is on — an unauthenticated corrupt-the-audit-log
-    endpoint has no business shipping in the running product."""
-    if not S.config.demo_mode:
-        raise HTTPException(status_code=404, detail="demo mode is off")
-    seq = S.audit.tamper_last_allow()
+async def audit_tamper(body: TamperBody = TamperBody(),
+                       principal: Principal = Depends(requires(auth_mod.P_DEMO))):
+    """Demo: corrupt one stored record so integrity verification catches it —
+    the one the operator clicked in the Audit table, or the most recent ALLOW
+    if none was specified. Gated on the same permission as the other Audit-tab
+    controls, not on demo_mode: the button is not hidden behind the demo bar,
+    so the endpoint behind it should not silently 404 for anyone else."""
+    seq = (S.audit.tamper_record(body.seq) if body.seq is not None
+           else S.audit.tamper_last_allow())
+    if seq is None:
+        raise HTTPException(status_code=404, detail="no matching audit record to tamper")
     _audit_operator(principal, event_type=EventType.DEMO, agent_id="",
                     action="demo.tamper", outcome=Outcome.DENY,
                     reason=f"Simulated tamper of audit record {seq} by {principal.id}")
     await ws_manager.broadcast({"type": "control", "data": {"event": "tamper", "seq": seq}})
     return {"ok": True, "tampered_seq": seq}
+
+
+@app.post("/admin/audit/untamper")
+async def audit_untamper(principal: Principal = Depends(requires(auth_mod.P_VIEW))):
+    """Undo the last simulated tamper, if one is still outstanding. The console
+    calls this once on every login, so a stray page refresh mid-demo cannot
+    leave a corrupted-looking record sitting in the log for whoever opens the
+    console next. Gated on the universal view permission, not demo.run, so it
+    self-heals no matter which role happens to be the one that reloads."""
+    seq = S.audit.untamper()
+    if seq is not None:
+        _audit_operator(principal, event_type=EventType.DEMO, agent_id="",
+                        action="demo.untamper",
+                        reason=f"Simulated tamper of audit record {seq} reverted on page load")
+        await ws_manager.broadcast({"type": "control", "data": {"event": "untamper", "seq": seq}})
+    return {"ok": True, "reverted_seq": seq}
 
 
 # --------------------------------------------------------------------------

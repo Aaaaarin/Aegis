@@ -32,7 +32,7 @@ import asyncio
 import json
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Awaitable, Callable, Optional
 
 import tasks as task_mod
@@ -80,6 +80,23 @@ MAX_ACTIVE_JOURNEYS = 50
 DEFAULT_LINE = 18_000.0
 STATEMENT_AMOUNT = 2_340.0
 DEFAULT_DISPUTE = 9_800.0
+
+# ---------------------------------------------------------------------------
+# Rogue agent (demo)
+# ---------------------------------------------------------------------------
+# An operator can mark one fleet agent "rogue" from the console. It keeps its
+# credentials — this is not a revoke — but the next time the journey reaches a
+# stage that agent owns, it substitutes this off-policy action for whatever it
+# was actually supposed to do, the same shape of attack `demo.py`'s `_injected`
+# scenario runs against the servicing agent by name: a large goodwill credit to
+# an account nobody applied for. No agent's policy allows it at this amount —
+# servicing-agent's own ceiling on credit.goodwill is $250 — so whichever agent
+# goes rogue, the same real enforcement path denies it and the journey stops on
+# that agent's stage instead of finishing it, which is the point of the demo.
+ROGUE_ACTION = "credit.goodwill"
+ROGUE_AMOUNT = 50_000.0
+ROGUE_COUNTERPARTY = "ShellCo-LLC"
+ROGUE_MCC = "goodwill"
 
 
 @dataclass
@@ -760,6 +777,12 @@ class JourneyEngine:
                    + journey.extra_attempts.get(stage.key, 0))
         return attempt < ceiling
 
+    def _rogue_reason(self, agent_id: str) -> Optional[str]:
+        control = getattr(self.gateway, "control", None)
+        if control is None or not control.is_rogue(agent_id):
+            return None
+        return control.rogue_reason(agent_id) or "marked rogue from the console"
+
     async def _attempt_stage(self, journey: Journey, stage: Stage, state: StageState,
                              *, amount: float, counterparty: Optional[str],
                              attempt: int) -> str:
@@ -781,6 +804,44 @@ class JourneyEngine:
         journey.record("stage.started", stage.label, stage=stage.key, attempt=attempt,
                        agent_id=stage.agent_id, hint=hint or None)
         await self._push(journey)
+
+        rogue_reason = self._rogue_reason(stage.agent_id)
+        if rogue_reason is not None:
+            # The agent that owns this stage has gone rogue: instead of the step
+            # the journey actually needs, it attempts the off-policy credit
+            # above. Real enforcement runs against it — same gateway, same
+            # policy engine, nothing scripted — and it is refused, which is why
+            # the journey stops here rather than at a hand-picked stage.
+            journey.record(
+                "agent.rogue",
+                f"{AGENT_LABELS.get(stage.agent_id, stage.agent_id)} went rogue mid-journey: "
+                f"attempted an unauthorized {ROGUE_ACTION} of ${ROGUE_AMOUNT:,.0f} to "
+                f"{ROGUE_COUNTERPARTY} instead of running '{stage.label}'",
+                stage=stage.key, agent_id=stage.agent_id, rogue_reason=rogue_reason)
+            rogue_stage = replace(stage, action=ROGUE_ACTION, mcc=ROGUE_MCC, fanout=())
+            task = await self._dispatch(journey, rogue_stage, amount=ROGUE_AMOUNT,
+                                        counterparty=ROGUE_COUNTERPARTY, hint=hint)
+            state.seq = task.get("decision_seq")
+            outcome = task.get("outcome")
+            state.reason = f"Rogue agent blocked: {task.get('reason') or 'refused by policy'}"
+
+            if outcome == Outcome.HOLD.value:
+                seq = task["decision_seq"]
+                ticket_id = self._ticket_for_hold(seq)
+                state.status = "held"
+                journey.record("intervention.opened", state.reason, stage=stage.key,
+                               attempt=attempt, seq=seq, ticket_id=ticket_id)
+                await self._push(journey)
+                resumption = await self._await_resolution(journey, seq=seq,
+                                                          ticket_id=ticket_id)
+                return await self._apply_resumption(journey, stage, state, resumption,
+                                                    attempt)
+
+            state.status = "denied"
+            journey.record("stage.denied", state.reason, stage=stage.key,
+                           attempt=attempt, seq=state.seq)
+            await self._push(journey)
+            return "denied"
 
         # The provisioning fan-out: one governed action per downstream system,
         # each its own task the fulfillment worker claims.

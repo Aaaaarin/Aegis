@@ -65,6 +65,10 @@ class AuditLog:
         self._last_hash = all_records[-1].hash if all_records else GENESIS_HASH
         self._next_seq = all_records[-1].seq + 1 if all_records else 1
         self._write_failures = 0
+        # The one record `tamper_record` most recently altered, and its original
+        # values, so a stray page refresh can put it back rather than leaving a
+        # corrupted-looking row in the log for whoever opens the console next.
+        self._last_tamper: Optional[dict] = None
 
     @property
     def last_hash(self) -> str:
@@ -211,24 +215,65 @@ class AuditLog:
         return out
 
     # -- demo --------------------------------------------------------------
-    def tamper_last_allow(self) -> Optional[int]:
-        """Demo only: silently corrupt the amount of the most recent ALLOW record
-        in the DB WITHOUT recomputing its hash, so verify_chain flags it.
+    def tamper_record(self, seq: int) -> Optional[int]:
+        """Demo: silently corrupt one stored record, chosen by the operator,
+        in the DB WITHOUT recomputing its hash, so verify_chain flags exactly
+        that seq.
 
         The in-memory copy is updated too. Previously only SQLite was written
         while the dashboard rendered from memory, so the most dramatic beat in
         the demo visibly did nothing."""
+        for r in self._records:
+            if r.seq != seq:
+                continue
+            d = r.model_dump()
+            original = {"amount": d.get("amount"), "amount_usd": d.get("amount_usd"),
+                       "reason": d.get("reason")}
+            if d.get("amount"):
+                d["amount"] = round(d["amount"] + 999_999.0, 2)  # attacker inflates a payment
+                d["amount_usd"] = round((d.get("amount_usd") or d["amount"]) + 999_999.0, 2)
+            d["reason"] = (d.get("reason") or "") + " [ALTERED]"
+            self._store.overwrite_audit_raw(r.seq, d)
+            r.amount = d["amount"]
+            r.amount_usd = d["amount_usd"]
+            r.reason = d["reason"]
+            self._last_tamper = {"seq": r.seq, **original}
+            return r.seq
+        return None
+
+    def tamper_last_allow(self) -> Optional[int]:
+        """Demo only: same as `tamper_record`, targeted at the most recent ALLOW
+        record, for a caller with no specific seq in mind."""
         for r in reversed(self._records):
             if _plain(r.outcome) == "ALLOW":
-                d = r.model_dump()
-                d["amount"] = round(d["amount"] + 999_999.0, 2)  # attacker inflates a payment
-                d["amount_usd"] = round(d["amount_usd"] + 999_999.0, 2)
-                d["reason"] = d["reason"] + " [ALTERED]"
-                self._store.overwrite_audit_raw(r.seq, d)
-                r.amount = d["amount"]
-                r.amount_usd = d["amount_usd"]
-                r.reason = d["reason"]
-                return r.seq
+                return self.tamper_record(r.seq)
+        return None
+
+    def untamper(self) -> Optional[int]:
+        """Undo the most recent `tamper_record`, restoring its exact original
+        values (and, since nothing here ever touched the stored hash, its
+        original hash is valid again too — `verify_chain` reports it clean).
+
+        Called once per page load, so a stray refresh mid-demo never leaves a
+        record with an inflated amount and an '[ALTERED]' reason sitting in
+        the log with no context for whoever opens the console next."""
+        pending = self._last_tamper
+        self._last_tamper = None
+        if pending is None:
+            return None
+        seq = pending["seq"]
+        for r in self._records:
+            if r.seq != seq:
+                continue
+            d = r.model_dump()
+            d["amount"] = pending["amount"]
+            d["amount_usd"] = pending["amount_usd"]
+            d["reason"] = pending["reason"]
+            self._store.overwrite_audit_raw(r.seq, d)
+            r.amount = d["amount"]
+            r.amount_usd = d["amount_usd"]
+            r.reason = d["reason"]
+            return seq
         return None
 
     def reset(self) -> None:
@@ -237,3 +282,4 @@ class AuditLog:
         self._last_hash = GENESIS_HASH
         self._next_seq = 1
         self._write_failures = 0
+        self._last_tamper = None

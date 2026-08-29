@@ -229,6 +229,12 @@ $("loginForm").onsubmit = async (event) => {
     renderSessionCard();
     applyRoleGates();
     connectWS();
+    // Every page load lands back on the login screen (the session is
+    // in-memory only), so this is the reliable "the operator just refreshed"
+    // hook: undo any tamper simulation still outstanding from before the
+    // reload, so a stray F5 mid-demo cannot leave a corrupted-looking record
+    // sitting in the Audit log with no context.
+    api("/admin/audit/untamper", { method: "POST" }).catch(() => {});
     await refresh();
     await loadPolicyAgents();
   } catch {
@@ -253,7 +259,8 @@ function applyRoleGates() {
     ["cfgSave", "config.write"], ["polSave", "policy.write"],
     ["polRollback", "policy.write"], ["polPropose", "policy.propose"],
     ["polSimulate", "policy.simulate"], ["tamperBtn", "demo.run"],
-    ["resetBtn", "demo.run"], ["checkpointBtn", "audit.verify"],
+    ["resetBtn", "demo.run"], ["rogueBtn", "control.revoke"],
+    ["checkpointBtn", "audit.verify"],
     ["verifyBtn", "audit.verify"], ["exportJsonBtn", "audit.export"],
     ["exportCsvBtn", "audit.export"],
   ];
@@ -288,95 +295,6 @@ function pushFeed(d) {
   const feed = $("feed");
   feed.prepend(feedRow(d));
   while (feed.childElementCount > 200) feed.removeChild(feed.lastChild);
-}
-
-// -------------------------------------------------------------- backend writes
-// The feed above says what was decided. This log says what each event
-// physically changed in the database: a task queue insert, a worker claim, an
-// audit chain append with its hash, a ledger posting with the balance it left.
-// Segments are [text, cssColor|null]; outcome words keep the decision palette,
-// everything else stays monochrome.
-const OUTCOME_COLOR = { ALLOW: "var(--ok)", DENY: "var(--deny)", HOLD: "var(--hold)" };
-const money2 = (n) => "$" + Number(n || 0).toLocaleString("en-US",
-  { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-const pad4 = (n) => String(n ?? 0).padStart(4, "0");
-
-function sysLog(table, segments) {
-  $("syslogEmpty").classList.add("hidden");
-  const row = el("div", "flex items-baseline gap-2.5");
-  const t = el("span", "shrink-0", new Date().toLocaleTimeString("en-GB"));
-  t.style.color = "var(--ink-3)";
-  row.appendChild(t);
-  const name = el("span", "w-24 shrink-0", table);
-  name.style.color = "var(--ink-2)";
-  row.appendChild(name);
-  const body = el("span", "flex-1 min-w-0 break-words");
-  for (const [text, color] of segments) {
-    const seg = el("span", null, text + " ");
-    seg.style.color = color || "var(--ink-3)";
-    body.appendChild(seg);
-  }
-  row.appendChild(body);
-  const host = $("syslog");
-  host.prepend(row);
-  while (host.childElementCount > 150) host.removeChild(host.lastChild);
-}
-
-function sysDecision(d) {
-  const segments = [[`append seq ${pad4(d.seq)}`, "var(--ink-2)"],
-                    [d.outcome, OUTCOME_COLOR[d.outcome]],
-                    [`${d.agent_id} ${d.action}`, null]];
-  if (d.hash) segments.push([`hash ${String(d.hash).slice(0, 10)}…`, null]);
-  sysLog("audit_log", segments);
-
-  for (const p of d.postings || []) {
-    sysLog("ledger", [
-      [`${p.debit} -> ${p.credit}`, "var(--ink-2)"],
-      [money2(p.amount_usd), "var(--ink)"],
-      [p.debit_balance === null || p.debit_balance === undefined
-        ? "" : `· ${p.debit} now ${money2(p.debit_balance)}`, null],
-    ]);
-  }
-  // The absence of a write is the product's point: a denial moves no money.
-  if (d.outcome === "DENY" && Number(d.amount) > 0) {
-    sysLog("ledger", [["no entry booked", "var(--ink-2)"],
-                      ["· a DENY moves no money", null]]);
-  }
-}
-
-function sysTask(t) {
-  const id = `#${t.task_id}`;
-  if (t.status === "pending") {
-    sysLog("agent_tasks", [[`insert ${id} pending`, "var(--ink-2)"],
-                           [`· ${t.stage} -> ${t.agent_id} queue`, null]]);
-  } else if (t.status === "claimed") {
-    sysLog("agent_tasks", [[`${id} claimed by ${t.claimed_by || t.agent_id}`, "var(--ink-2)"]]);
-  } else {
-    const color = t.status === "allowed" ? "var(--ok)"
-      : t.status === "denied" || t.status === "error" ? "var(--deny)"
-      : t.status === "held" ? "var(--hold)" : "var(--ink-2)";
-    const segments = [[`${id} -> ${t.status}`, color]];
-    if (t.decision_seq) segments.push([`· seq ${pad4(t.decision_seq)}`, null]);
-    if (t.model) segments.push([`· ${t.model}`, null]);
-    sysLog("agent_tasks", segments);
-  }
-}
-
-const journeySeen = new Map();     // journey_id -> last status logged
-function sysJourney(j) {
-  const prev = journeySeen.get(j.journey_id);
-  if (prev === j.status) return;   // stage pushes without a status change are noise
-  journeySeen.set(j.journey_id, j.status);
-  const color = j.status === "active" ? "var(--ok)"
-    : j.status === "paused" ? "var(--hold)"
-    : j.status === "declined" || j.status === "stopped" ? "var(--deny)" : "var(--ink-2)";
-  if (prev === undefined) {
-    sysLog("journeys", [[`insert ${j.journey_id}`, "var(--ink-2)"],
-                        [`· ${j.applicant} · ${money(j.requested_line)} requested`, null]]);
-  } else {
-    sysLog("journeys", [[`update ${j.journey_id}`, "var(--ink-2)"],
-                        [`${prev} -> `, null], [j.status, color]]);
-  }
 }
 
 // ------------------------------------------------------------------ drawer
@@ -445,14 +363,9 @@ $("drawerClose").onclick = () => {
 // this action allowed, and why". This is the only view onto an actor, and it
 // answers the question a bank has to settle separately: should this agent hold
 // this authority, at this cost, given what stalls without it.
-function adSection(title, note) {
+function adSection(title) {
   const wrap = el("div");
   wrap.appendChild(el("h3", "card-title", title));
-  if (note) {
-    const sub = el("div", "text-xs mt-1", note);
-    sub.style.color = "var(--ink-3)";
-    wrap.appendChild(sub);
-  }
   return wrap;
 }
 function adRow(label, value, mono = true) {
@@ -492,10 +405,11 @@ async function openAgentDrawer(agentId) {
     body.appendChild(desc);
   }
 
-  // ---- 1. Authority: the grant diffed against every attempt observed.
-  const auth = adSection("Authority",
-    "Granted actions against what this agent has actually done. An unused grant "
-    + "is a least-privilege finding, not a formatting detail.");
+  // ---- 1. Separation of duties: the grant diffed against every attempt
+  // observed, plus the one action this agent is explicitly barred from.
+  // Terse by design: the table already carries the finding (never used /
+  // always blocked / in use), so it needs no paragraph restating it.
+  const auth = adSection("Separation of Duties");
   const table = el("div", "mt-3");
   for (const row of d.authority.granted) {
     const line = el("div", "flex items-baseline gap-3 text-sm py-1.5 border-b");
@@ -515,19 +429,14 @@ async function openAgentDrawer(agentId) {
     table.appendChild(line);
   }
   auth.appendChild(table);
-  const verdict = el("p", "text-sm mt-3 leading-relaxed", d.authority.verdict);
-  verdict.style.color = "var(--ink-2)";
-  auth.appendChild(verdict);
   if (d.sod_conflicts.length) {
-    auth.appendChild(adRow("SoD blocked", d.sod_conflicts.join(", ")));
+    auth.appendChild(adRow("Blocked by SoD", d.sod_conflicts.join(", ")));
   }
   body.appendChild(auth);
 
   // ---- 2. Behaviour: which control is actually binding.
   const e = d.economics;
-  const behaviour = adSection("Behaviour",
-    "Measured on this gateway. Latency is Aegis enforcement overhead, not how "
-    + "long the agent took to think.");
+  const behaviour = adSection("Behaviour");
   const counts = el("div", "flex gap-6 mt-3");
   for (const [label, n] of [["ALLOW", e.allow], ["DENY", e.deny], ["HOLD", e.hold]]) {
     const cell = el("div");
@@ -538,18 +447,18 @@ async function openAgentDrawer(agentId) {
     counts.appendChild(cell);
   }
   behaviour.appendChild(counts);
-  behaviour.appendChild(adRow("enforcement p50 / p95",
-    `${e.latency_ms.p50} ms / ${e.latency_ms.p95} ms  (n=${e.latency_ms.n})`));
+  behaviour.appendChild(adRow("Enforcement p50 / p95",
+    `${e.latency_ms.p50} ms / ${e.latency_ms.p95} ms`));
   if (e.binding_controls.length) {
-    behaviour.appendChild(adRow("binding controls",
+    behaviour.appendChild(adRow("Binding controls",
       e.binding_controls.map((c) => `${c.control} x${c.count}`).join(" · ")));
   }
-  behaviour.appendChild(adRow("daily spend",
+  behaviour.appendChild(adRow("Daily spend",
     `${money(d.daily_spent)} of ${d.caps.daily ? money(d.caps.daily) : "no cap"}`));
   body.appendChild(behaviour);
 
   // ---- 3. Economics: modeled unit values, measured counts.
-  const econ = adSection("Economics", e.basis);
+  const econ = adSection("Economics");
   const grid = el("div", "grid grid-cols-3 gap-4 mt-3");
   const stat = (label, value) => {
     const cell = el("div");
@@ -559,36 +468,30 @@ async function openAgentDrawer(agentId) {
     cell.appendChild(cap);
     return cell;
   };
-  grid.appendChild(stat("value delivered", money(e.value_usd)));
-  grid.appendChild(stat("cost incurred", "$" + e.cost_usd.toFixed(2)));
-  grid.appendChild(stat("value blocked", money(e.blocked_usd)));
+  grid.appendChild(stat("Value delivered", money(e.value_usd)));
+  grid.appendChild(stat("Cost incurred", "$" + e.cost_usd.toFixed(2)));
+  grid.appendChild(stat("Value blocked", money(e.blocked_usd)));
   econ.appendChild(grid);
-  econ.appendChild(adRow("cost per success",
+  econ.appendChild(adRow("Cost per success",
     e.cost_per_success_usd === null
       ? "no successful action yet"
       : "$" + e.cost_per_success_usd.toFixed(2)));
-  econ.appendChild(adRow("share of fleet",
+  econ.appendChild(adRow("Share of fleet",
     `${(e.cost_share * 100).toFixed(1)}% of cost, ${(e.value_share * 100).toFixed(1)}% of value`));
-  const modeled = el("p", "text-xs mt-3 leading-relaxed",
-    "Modeled figures. Unit values are stated assumptions; the counts they "
-    + "multiply are real decisions from the audit chain. Not a claim about "
-    + "anyone's book.");
-  modeled.style.color = "var(--ink-3)";
-  econ.appendChild(modeled);
   body.appendChild(econ);
 
-  // ---- 4. Blast radius: what revoking this agent strands.
+  // ---- 4. Fleet orchestration: what revoking this agent strands, from the
+  // journey's own enforced prerequisite edges. Rows only, no narration.
   const br = d.blast_radius;
-  const blast = adSection("Blast radius",
-    "Computed from the journey's enforced prerequisite edges, not from a diagram.");
-  const summary = el("p", "text-sm mt-3 leading-relaxed", br.summary);
-  blast.appendChild(summary);
+  const blast = adSection("Fleet Orchestration");
   if (br.owns.length) {
-    blast.appendChild(adRow("owns", br.owns.map((s) => s.label).join(", "), false));
+    blast.appendChild(adRow("Owns", br.owns.map((s) => s.label).join(", "), false));
   }
   if (br.stalls.length) {
-    blast.appendChild(adRow("stalls downstream",
+    blast.appendChild(adRow("Stalls downstream",
       br.stalls.map((s) => `${s.label} (${s.agent})`).join(", "), false));
+  } else {
+    blast.appendChild(adRow("Stalls downstream", "nothing", false));
   }
   for (const a of br.applicants) {
     blast.appendChild(adRow(a.applicant, `stops at ${a.blocked_on[0]}`, false));
@@ -597,7 +500,7 @@ async function openAgentDrawer(agentId) {
 
   // ---- Recent decisions, as a way back into the trace drawer.
   if (d.recent_decisions.length) {
-    const recent = adSection("Recent decisions", "click a row for its control trace");
+    const recent = adSection("Recent Decisions");
     const list = el("div", "mt-3");
     for (const r of d.recent_decisions) {
       const row = el("button",
@@ -633,14 +536,7 @@ function connectWS() {
   ws.onclose = () => { setLive(false); if (session) setTimeout(connectWS, 1200); };
   ws.onmessage = (e) => {
     const msg = JSON.parse(e.data);
-    if (msg.type === "decision") { pushFeed(msg.data); sysDecision(msg.data); }
-    if (msg.type === "task") sysTask(msg.data);
-    if (msg.type === "journey") sysJourney(msg.data);
-    if (msg.type === "reset") {
-      clear($("syslog"));
-      $("syslogEmpty").classList.remove("hidden");
-      journeySeen.clear();
-    }
+    if (msg.type === "decision") pushFeed(msg.data);
     if (msg.type === "demo") $("demoNote").textContent = msg.data.note;
     if (msg.type === "demo_complete") {
       $("demoNote").textContent = msg.data.note || `${msg.data.scenario} complete`;
@@ -649,10 +545,14 @@ function connectWS() {
     if (["control", "policy_updated", "config_updated", "incidents", "intervention", "reset"].includes(msg.type)) refresh();
   };
 }
-function setLive(on) {
-  $("liveDot").firstElementChild.className = `w-2 h-2 rounded-full ${on ? "bg-emerald-400" : "bg-slate-500"}`;
-  $("liveTxt").textContent = on ? "live" : "reconnecting";
+let wsLive = false, restStale = false;
+function paintLiveDot() {
+  const cls = restStale ? "bg-amber-400" : wsLive ? "bg-emerald-400" : "bg-slate-500";
+  $("liveDot").firstElementChild.className = `w-2 h-2 rounded-full ${cls}`;
+  $("liveTxt").textContent = wsLive ? "live" : "reconnecting";
 }
+function setLive(on) { wsLive = on; paintLiveDot(); }
+function setStale(on) { restStale = on; paintLiveDot(); }
 
 // ------------------------------------------------------------------ state
 async function refresh() {
@@ -661,23 +561,15 @@ async function refresh() {
   try {
     s = await api("/admin/state");
     setError("");
-  } catch (err) {
-    // A silent `catch { return; }` used to freeze every number on screen with no
-    // indication that the console had stopped listening.
-    setError(`Cannot reach the gateway: ${err.message}. Numbers below are stale.`);
+    setStale(false);
+  } catch {
+    setStale(true);
     return;
   }
   lastState = s;
 
   // The scripted-rehearsal bar exists only when the server runs in demo mode.
   $("demoBar").classList.toggle("hidden", !(s.config && s.config.demo_mode));
-
-  // The footer states the store this instance is actually on, not a claim.
-  if (s.runtime && s.runtime.db) {
-    $("footDb").textContent = s.runtime.db === "postgres"
-      ? "hash-chained audit on Postgres (Supabase)"
-      : "hash-chained audit on SQLite (dev), Postgres in prod";
-  }
 
   setVal($("kAllow"), s.counts.ALLOW ?? 0);
   setVal($("kDeny"), s.counts.DENY ?? 0);
@@ -698,6 +590,7 @@ async function refresh() {
   }
 
   renderAgents(s.agents);
+  renderRogueControl(s.control);
   renderDependencyGraph(s);
   renderEconomics(s.economics, s.economic_flags);
   renderPending(s.pending, s.server_time);
@@ -731,6 +624,46 @@ function refreshAuditIfIdle() {
   loadAudit();
 }
 
+// ------------------------------------------------------- rogue agent (demo)
+// Mirrors journey.py's CARD_JOURNEY_AGENTS / AGENT_LABELS: only the six
+// agents that own a stage of the card journey can meaningfully go rogue, so
+// those are the only ones offered here.
+const JOURNEY_AGENT_LABELS = {
+  "application-agent": "Application", "decisioning-agent": "Decisioning",
+  "fulfillment-agent": "Fulfillment", "servicing-agent": "Servicing",
+  "billpay-agent": "Bill Pay", "dispute-agent": "Dispute",
+};
+let rogueSelectBuilt = false;
+function renderRogueControl(control) {
+  const select = $("rogueAgentSelect");
+  const btn = $("rogueBtn");
+  if (!select || !btn || !control) return;
+  if (!rogueSelectBuilt) {
+    clear(select);
+    for (const [id, label] of Object.entries(JOURNEY_AGENT_LABELS)) {
+      const option = el("option", null, label);
+      option.value = id;
+      select.appendChild(option);
+    }
+    rogueSelectBuilt = true;
+  }
+  const active = (control.rogue || []).find((id) => JOURNEY_AGENT_LABELS[id]);
+  select.classList.toggle("hidden", !!active);
+  btn.disabled = !can("control.revoke");
+  if (active) {
+    btn.textContent = `Clear rogue: ${JOURNEY_AGENT_LABELS[active]}`;
+    btn.style.background = "var(--card-2)";
+    btn.style.color = "var(--ink)";
+    btn.onclick = () => act(`/admin/agent/${encodeURIComponent(active)}/clear-rogue`, { reason: "" });
+  } else {
+    btn.textContent = "Make agent rogue";
+    btn.style.background = "var(--deny)";
+    btn.style.color = "#fff";
+    btn.onclick = () => act(`/admin/agent/${encodeURIComponent(select.value)}/make-rogue`,
+      { reason: "Triggered from the console for a demo" });
+  }
+}
+
 function renderAgents(agents) {
   const host = $("agents");
   clear(host);
@@ -758,6 +691,10 @@ function renderAgents(agents) {
     const title = el("div", "font-semibold text-[15px]", a.name);
     if (a.revoked) {
       const tag = el("span", "text-[11px] px-1.5 py-0.5 rounded bg-red-900 text-red-300 ml-1.5", "REVOKED");
+      title.appendChild(tag);
+    }
+    if (a.rogue) {
+      const tag = el("span", "text-[11px] px-1.5 py-0.5 rounded bg-red-900 text-red-300 ml-1.5", "ROGUE");
       title.appendChild(tag);
     }
     head.appendChild(title);
@@ -788,6 +725,10 @@ function renderAgents(agents) {
     if (a.revoked && a.revoke_reason) {
       card.appendChild(el("div", "text-xs text-red-400 mb-2", a.revoke_reason));
     }
+    if (a.rogue) {
+      card.appendChild(el("div", "text-xs text-red-400 mb-2",
+        "Will attempt an off-policy action on its next journey stage (demo trigger)"));
+    }
 
     if (cap) {
       const track = el("div", "w-full h-1.5 bg-[var(--line)] rounded");
@@ -801,14 +742,6 @@ function renderAgents(agents) {
       card.appendChild(el("div", "text-xs text-slate-600 mt-1.5", "no spend cap (utility agent)"));
     }
 
-    const mccCaps = a.caps.per_mcc || {};
-    const mccNames = Object.keys(mccCaps);
-    if (mccNames.length) {
-      const line = mccNames
-        .map((m) => `${m} ${money(a.mcc_spent?.[m] || 0)}/${money(mccCaps[m])}`)
-        .join(" · ");
-      card.appendChild(el("div", "text-xs text-slate-600 mt-1.5 mono", line));
-    }
     host.appendChild(card);
   }
 
@@ -1721,6 +1654,19 @@ function renderChart(agents) {
 
 // ------------------------------------------------------------------ audit
 let tamperedSeq = null;
+// "Simulate tamper" arms picking mode instead of tampering a record outright:
+// the operator names the target by clicking its row, which is the more
+// convincing demo (an attacker altered *this* payment) and means a click on
+// the table means one of two different things depending on whether picking
+// is armed, so every row's onclick has to check it.
+let tamperPicking = false;
+function setTamperPicking(on) {
+  tamperPicking = on;
+  const btn = $("tamperBtn");
+  btn.classList.toggle("btn-accent", on);
+  btn.classList.toggle("btn-ghost", !on);
+  btn.textContent = on ? "Cancel: click a record to tamper" : "Simulate tamper";
+}
 async function loadAudit() {
   let records;
   const filter = $("auditFilter").value;
@@ -1746,7 +1692,7 @@ async function loadAudit() {
     outcomeCell.appendChild(badge(r.outcome));
     tr.appendChild(outcomeCell);
     tr.appendChild(el("td", "pr-3 text-slate-600", `${String(r.hash).slice(0, 12)}...`));
-    tr.onclick = () => openDrawer(feedCache.get(r.seq) || r);
+    tr.onclick = () => (tamperPicking ? tamperRecord(r.seq) : openDrawer(feedCache.get(r.seq) || r));
     body.appendChild(tr);
   }
 }
@@ -1767,13 +1713,41 @@ $("checkpointBtn").onclick = async () => {
   node.appendChild(el("span", "text-slate-300",
     `Chain checkpointed at seq ${cp.seq}, root ${String(cp.root_hash).slice(0, 16)}...`));
 };
-$("tamperBtn").onclick = async () => {
-  const r = await api("/admin/audit/tamper", { method: "POST" });
-  tamperedSeq = r.tampered_seq;
+async function tamperRecord(seq) {
+  setTamperPicking(false);
+  const node = $("verifyResult");
+  clear(node);
+  try {
+    const r = await api("/admin/audit/tamper", { method: "POST", body: JSON.stringify({ seq }) });
+    tamperedSeq = r.tampered_seq;
+    node.appendChild(el("span", "text-slate-400",
+      `A stored record was altered by a simulated attacker (seq ${r.tampered_seq}, highlighted below). Click Verify integrity.`));
+  } catch (err) {
+    node.appendChild(el("span", "text-red-400", `Could not tamper that record: ${err.message}`));
+  }
+  loadAudit();
+}
+$("tamperBtn").onclick = () => {
+  if (tamperPicking) { setTamperPicking(false); return; }
+  setTamperPicking(true);
   const node = $("verifyResult");
   clear(node);
   node.appendChild(el("span", "text-slate-400",
-    `A stored record was altered by a simulated attacker (seq ${r.tampered_seq}, highlighted below). Click Verify integrity.`));
+    "Click any record below to simulate an attacker altering it."));
+};
+$("untamperBtn").onclick = async () => {
+  setTamperPicking(false);
+  const node = $("verifyResult");
+  clear(node);
+  try {
+    const r = await api("/admin/audit/untamper", { method: "POST" });
+    if (r.reverted_seq === tamperedSeq) tamperedSeq = null;
+    node.appendChild(el("span", "text-slate-400", r.reverted_seq
+      ? `Reverted the simulated tamper on seq ${r.reverted_seq}.`
+      : "Nothing to revert."));
+  } catch (err) {
+    node.appendChild(el("span", "text-red-400", `Could not clear the tamper: ${err.message}`));
+  }
   loadAudit();
 };
 function download(path) {
@@ -1884,6 +1858,7 @@ $("resetBtn").onclick = () => confirmThen({
   onConfirm: async () => {
     feedCache.clear();
     tamperedSeq = null;
+    setTamperPicking(false);
     clear($("feed"));
     clear($("verifyResult"));
     $("demoNote").textContent = "";
