@@ -3,8 +3,9 @@
 **The check between AI agents and your money.**
 
 An AI agent that can pay bills will believe a fake invoice sooner or later. Aegis
-sits between the agent and the payment: the agent asks, Aegis checks, and only
-Aegis holds the payment key. A refused payment never reaches the bank.
+sits between the agent and the payment: the agent asks, Aegis checks, and your own
+payment code runs only on a yes. The agent never has the payment key, so a refused
+payment never reaches the bank.
 
 First built at CodeStreet, American Express's 2026 hackathon.
 
@@ -53,9 +54,12 @@ function once, or use `guard(..., wait=600)`. If your function fails, the invoic
 used up until a person says it can be asked for again, because a failure can be a
 lost reply.
 
-With a payment rail connected, `aegis.request(...)` has Aegis make the payment, and the
-agent never holds a payment key. `sdk/aegis_mcp.py` does either for an agent that
-speaks MCP. If Aegis can't be reached, the answer is no.
+Your payment key stays with that code, somewhere the agent can't read it. Aegis never
+needs it. `sdk/aegis_mcp.py` does the same for an agent that speaks MCP: it runs your
+payment program after a yes. If Aegis can't be reached, the answer is no.
+
+`aegis.request(...)` has Aegis make the payment itself. That is for the demo's pretend
+bank and for RazorpayX test keys, so you can try it with no payment code of your own.
 
 ## What it checks before money moves
 

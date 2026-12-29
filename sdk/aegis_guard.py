@@ -4,16 +4,16 @@
 
     aegis = Aegis("https://your-aegis", key="...")
 
-There are two ways to use it, and the difference is who makes the payment.
-
 Your code pays. Aegis checks, your function runs only on a yes, and what happened
-is written to the log:
+is written to the log. Keep the payment key with that function, somewhere the agent
+can't read it. Aegis never needs it:
 
     @aegis.guard("payment.initiate")
     def pay(payee, amount, reference, account):
         ...                                  # your own payment code
 
-Aegis pays. It holds the payment key, so the agent has nothing to steal:
+To try it with no payment code of your own, the public sandbox (or a copy with
+RazorpayX test keys) can make the payment itself:
 
     answer = aegis.request("payment.initiate", payee="Tamarind Hosting",
                            amount=20000, reference="TH-3001")

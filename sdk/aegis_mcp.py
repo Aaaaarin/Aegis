@@ -11,11 +11,12 @@ One file, no dependencies. Give it to any agent that speaks MCP over stdio:
 The agent gets tools to ask for a payment, to see who it may pay, and to follow up
 one that waited for a person. It never gets a payment key.
 
-Without AEGIS_PAY_COMMAND, Aegis makes the payments that pass. With it, Aegis only
-checks, and this server runs your program for each yes, with the payment as JSON on
-its input: {"payee", "account", "amount", "reference", "action"}. Exit code 0 means it
-was paid, and the first line it prints is kept as the payment's id. The account is
-the one on file, never one the agent chose.
+Without AEGIS_PAY_COMMAND, the payments that pass are made by Aegis, which only the
+public sandbox or a copy with RazorpayX test keys can do. With it, Aegis only checks,
+and this server runs your program for each yes, with the payment as JSON on its input:
+{"payee", "account", "amount", "reference", "action"}. Exit code 0 means it was paid,
+and the first line it prints is kept as the payment's id. The account is the one on
+file, never one the agent chose.
 
 If Aegis can't be reached, the answer is no.
 """

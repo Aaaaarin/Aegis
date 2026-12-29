@@ -279,16 +279,16 @@
     if (lang === "http") return `curl -X POST ${base}/sandbox/v1/agent/action \\\n  -H "Authorization: Bearer ${key}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"action": "${pack.action}", "amount": ${amount},\n       "counterparty": "${payee.name}",\n       "metadata": {"reference": "${ref}"}}'`;
     if (lang === "mcp") return `# One file, nothing to install. Save it once:\n#   curl -O ${base}/aegis_mcp.py\n# Then add it to your agent's MCP settings, with the full path to the file:\n{\n  "mcpServers": {\n    "payments": {\n      "command": "python3",\n      "args": ["/full/path/to/aegis_mcp.py"],\n      "env": {\n        "AEGIS_URL": "${base}/sandbox",\n        "AEGIS_KEY": "${key}",\n        "AEGIS_ACTION": "${pack.action}"\n      }\n    }\n  }\n}`;
     if (lang === "guard") return `# One file, nothing to install:\n#   curl -O ${base}/aegis_guard.py\nfrom aegis_guard import Aegis\n\naegis = Aegis("${base}/sandbox", key="${key}")\n\n@aegis.guard("${pack.action}")\ndef pay(payee, amount, reference, account=None):\n    # Your own payment code. It only runs after a yes,\n    # and account is the one on file.\n    print("Paying", payee, amount, "into", account)\n    return "your-payment-id"\n\npay("${payee.name}", ${amount}, "${ref}")\n\n# The same bill again, or a new bank account: refused, and pay() never runs.\n# pay("${payee.name}", ${amount}, "${ref}")`;
-    return `# One file, nothing to install:\n#   curl -O ${base}/aegis_guard.py\nfrom aegis_guard import Aegis\n\naegis = Aegis("${base}/sandbox", key="${key}")\n\n# ${DATA.name} holds the payment key and pays. Your agent only asks.\nanswer = aegis.request("${pack.action}", payee="${payee.name}",\n                       amount=${amount}, reference="${ref}")\n\nprint(answer.outcome, answer.message)   # ALLOW, DENY or HOLD\nprint(answer.payment)                   # only when money moved`;
+    return `# One file, nothing to install:\n#   curl -O ${base}/aegis_guard.py\nfrom aegis_guard import Aegis\n\naegis = Aegis("${base}/sandbox", key="${key}")\n\n# In this sandbox ${DATA.name} makes the payment. In your own copy, your code does.\nanswer = aegis.request("${pack.action}", payee="${payee.name}",\n                       amount=${amount}, reference="${ref}")\n\nprint(answer.outcome, answer.message)   # ALLOW, DENY or HOLD\nprint(answer.payment)                   # only when money moved`;
   }
 
   function renderCode() {
     $("code").textContent = snippet(view.lang);
     $("how").textContent = {
-      guard: `Keep the payment code you have. ${DATA.name} checks each call first, and your function runs only on a yes.`,
-      python: `Give ${DATA.name} the payment key and take it away from the agent. ${DATA.name} pays what passes.`,
-      mcp: "For any agent that speaks MCP. It gets a tool that can ask for a payment, and no key.",
-      http: "For any language. Send one request before each payment."
+      guard: `This is how a company uses it. ${DATA.name} checks each call first, and your function runs only on a yes. Keep the payment key with that function, where the agent can't read it.`,
+      python: `The quickest try, with no payment code of your own. In this sandbox ${DATA.name} makes the payments that pass.`,
+      mcp: "For any agent that speaks MCP. It gets a tool that can ask for a payment, and no payment key. In your own copy, the tool runs your payment program after a yes.",
+      http: "For any language. In this sandbox the payment is made for you. In your own copy, add \"check_only\": true and make it yourself after a yes."
     }[view.lang];
     $("getkey").hidden = !!view.state;
     if (!$("live-text").dataset.hit) $("live-text").textContent = view.state ? "Waiting for your agent's first call." : "";

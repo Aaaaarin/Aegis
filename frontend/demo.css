@@ -167,9 +167,10 @@ summary { cursor:pointer; color:var(--stamp-deep); font-weight:600; padding:8px 
 
 /* Who holds which key */
 .keys { display:grid; margin-top:22px; }
-.keys div { background:var(--paper); border:1px solid var(--rule); border-radius:3px; padding:16px 18px; display:grid; }
+.keys div { background:var(--paper); border:1px solid var(--rule); border-radius:3px; padding:16px 18px; display:grid; align-content:start; }
 .keys .gate { border:2px solid var(--stamp); }
 .keys span { color:var(--ink-2); }
+.keys + .sub { margin-top:18px; }
 .keys i { display:block; width:2px; height:26px; background:var(--ink-2); margin-left:32px; }
 
 .code { position:relative; margin-top:16px; background:var(--ink); color:#eef2ee; border-radius:4px; }

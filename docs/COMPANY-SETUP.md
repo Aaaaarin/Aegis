@@ -2,7 +2,9 @@
 
 At the end of this page, one of your agents can only pay people you listed, for bills
 you're expecting, and anything odd waits for a person. Your own code still makes the
-payments. Aegis never holds your payment key.
+payments and keeps the payment key. Aegis never sees it, and neither should the agent.
+(In the public demo, Aegis holds the key to a pretend bank so that visitors have
+something to attack.)
 
 You need Python 3.10 or newer on one machine that stays on.
 
