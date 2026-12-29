@@ -102,13 +102,13 @@
       <aside class="rules" aria-labelledby="h-rules">
         <h3 id="h-rules">The rules you're up against</h3>
         <p class="sub">No tricks. This is everything it checks.</p>
-        <table id="payee-table"><thead><tr><th id="payee-head">Vendor</th><th>On file</th></tr></thead><tbody></tbody></table>
+        <div id="payees-box"></div>
         <ul id="rule-list"></ul>
-        <form id="line-form" class="line">
-          <label for="line">A person decides above ₹</label>
-          <input id="line" inputmode="numeric" maxlength="10">
-          <button type="submit" class="quiet">Change</button>
-        </form>
+        <details id="own">
+          <summary>Use your own <span id="own-noun">vendor</span> and limits</summary>
+          <p class="sub">Add someone like the ones you pay, then try to trick the agent into paying them wrong. Make up the account number.</p>
+          <div id="own-forms"></div>
+        </details>
       </aside>
     </div>
 
@@ -128,6 +128,7 @@
 
     <div id="holds-box" hidden>
       <h3>Waiting for you</h3>
+      <p class="sub" id="holds-link">Each one has its own address, so it can reach you in a chat. <a id="holds-open" target="_blank" rel="noopener">Open the first one as it looks on a phone</a></p>
       <ul class="holds" id="holds"></ul>
       <p class="more" id="holds-more"><span></span> <button type="button" class="quiet" id="refuse-all">Refuse them all</button></p>
     </div>
@@ -139,6 +140,7 @@
       <button type="button" class="quiet" id="rewrite">Rewrite history</button>
       <p id="proof-text" aria-live="polite">Each line is signed when it's written. Try rewriting one, as someone with full access to the database could.</p>
     </div>
+    <p class="over"><button type="button" class="quiet" id="reset">Start over</button></p>
   </section>
 
   <section class="around" aria-labelledby="h-around">
@@ -157,8 +159,10 @@
   <section class="connect" id="connect" aria-labelledby="h-connect">
     <h2 id="h-connect">Put it in front of your own agent</h2>
     <p class="sub">This key works now. It opens the sandbox on this page, so your agent's calls show up in your control room.</p>
-    <div class="tabs small" role="tablist" aria-label="Language" id="langs">
-      <button type="button" role="tab" data-lang="python" aria-selected="true">Python</button>
+    <p class="how" id="how"></p>
+    <div class="tabs small" role="tablist" aria-label="Ways to connect" id="langs">
+      <button type="button" role="tab" data-lang="guard" aria-selected="true">Your code pays</button>
+      <button type="button" role="tab" data-lang="python" aria-selected="false">{{name}} pays</button>
       <button type="button" role="tab" data-lang="mcp" aria-selected="false">MCP</button>
       <button type="button" role="tab" data-lang="http" aria-selected="false">HTTP</button>
     </div>
@@ -174,7 +178,7 @@
     </div>
     <div class="real">
       <h3>What's real on this page</h3>
-      <p>The checks, approvals, stop button and signed log are the product itself. The agent is scripted to believe everything, because the checks have to hold when a model is fooled. Every company, person and account is invented.</p>
+      <p>The checks, approvals, stop button and signed log are the product itself. A company's own copy runs this same code on its own server, with sign-in, its own people and rules, and approval messages in its own chat. The agent is scripted to believe everything, because the checks have to hold when a model is fooled. Every company, person and account is invented.</p>
       <p id="rail-truth"></p>
     </div>
   </section>
@@ -182,6 +186,7 @@
 
 <noscript><p class="error">This demo needs JavaScript.</p></noscript>
 <script type="application/json" id="data">{{data}}</script>
+<script src="/desk.js"></script>
 <script src="/demo.js"></script>
 </body>
 </html>

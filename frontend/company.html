@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{name}}</title>
+  <meta name="theme-color" content="#eef2ee">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='3' y='3' width='26' height='26' rx='4' fill='none' stroke='%234a35a8' stroke-width='3'/%3E%3Cpath d='M9 16.5l5 5L23.5 11' fill='none' stroke='%234a35a8' stroke-width='3.4'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/vendor/fonts/fonts.css">
+  <link rel="stylesheet" href="/demo.css">
+</head>
+<body>
+<header class="top">
+  <span class="mark"><svg viewBox="0 0 32 32" width="24" height="24" aria-hidden="true"><rect x="3" y="3" width="26" height="26" rx="4" fill="none" stroke="currentColor" stroke-width="3"/><path d="M9 16.5l5 5L23.5 11" fill="none" stroke="currentColor" stroke-width="3.4"/></svg>{{name}}</span>
+  <p id="me" hidden><span></span> <button type="button" class="quiet" id="signout">Sign out</button></p>
+</header>
+
+<main>
+  <section class="one" id="door" hidden>
+    <h1 id="door-title"></h1>
+    <p class="sub" id="door-text"></p>
+    <div class="sheet slip" id="door-form"></div>
+    <p class="error" id="door-error" role="alert" hidden></p>
+  </section>
+
+  <div id="inside" hidden>
+    <section class="room" aria-labelledby="h-now">
+      <h1 id="h-now"></h1>
+      <p class="sub" id="now-text"></p>
+      <p class="error" id="error" role="alert" hidden></p>
+      <p class="banner" id="stopped" hidden>Everything is stopped. No agent can get a yes, not even for a payment you approve.</p>
+      <ul class="holds" id="holds"></ul>
+      <p class="more"><button type="button" class="stop" id="stop" hidden></button> <button type="button" class="quiet" id="refuse-all" hidden>Refuse everything waiting</button></p>
+      <p class="fine" id="messages"></p>
+    </section>
+
+    <section class="room" id="agents" aria-labelledby="h-agents">
+      <h2 id="h-agents">Agents and their rules</h2>
+      <div class="tabs" role="tablist" aria-label="Which agent" id="tabs"></div>
+      <div id="agent"></div>
+      <details id="new-agent"><summary>Add an agent</summary><div id="new-agent-form"></div></details>
+    </section>
+
+    <section class="room" aria-labelledby="h-log">
+      <h2 id="h-log">Everything that happened</h2>
+      <div class="log-wrap"><table class="log" id="log"><thead><tr><th>#</th><th>What</th><th>Who</th><th class="r">Amount</th><th>Signature</th></tr></thead><tbody></tbody></table></div>
+      <div class="proof">
+        <button type="button" class="quiet" id="check">Check the log</button>
+        <a class="quiet" href="/api/log.csv" download>Download it all</a>
+        <p id="proof-text" aria-live="polite"></p>
+      </div>
+    </section>
+
+    <section class="room" aria-labelledby="h-people">
+      <h2 id="h-people">People</h2>
+      <div id="people"></div>
+      <details><summary>Change your password</summary><div id="password"></div></details>
+    </section>
+  </div>
+</main>
+<noscript><p class="error">This page needs JavaScript.</p></noscript>
+<script type="application/json" id="data">{{data}}</script>
+<script src="/desk.js"></script>
+<script src="/company.js"></script>
+</body>
+</html>

@@ -33,9 +33,10 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 import config
-from models import (Account, AgentIdentity, AgentKey, AuditRecord,
+from models import (Account, AgentIdentity, AgentKey, AuditRecord, ExpectedBill,
                     GovernanceConfig, Hold, HoldStatus, Incident,
-                    InterventionTicket, LedgerEntry, Operator, Policy)
+                    InterventionTicket, LedgerEntry, Operator, Permission, Policy,
+                    normalize_account)
 
 # Legacy SQLite path override; tests and local tooling point at temp files
 # through this. AEGIS_DATABASE_URL (read via config) wins when set.
@@ -68,8 +69,9 @@ class _Sqlite:
     sharing one connection returned partially-populated rows under concurrent
     load. Every thread gets its own connection."""
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, durable: bool = False):
         self.path = path
+        self._sync = "FULL" if durable else "NORMAL"
         self._local = threading.local()
         self._memory = path == ":memory:"
         # An in-memory database is private to its connection unless it is opened
@@ -93,7 +95,7 @@ class _Sqlite:
         # commit, which keeps per-action enforcement overhead low.
         if not self._memory:
             conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute(f"PRAGMA synchronous={self._sync}")
             conn.execute("PRAGMA busy_timeout=10000")
         conn.execute("PRAGMA foreign_keys=ON")
         return conn
@@ -425,6 +427,27 @@ PG_MIGRATIONS: list[tuple[int, str]] = [
     );
     CREATE INDEX IF NOT EXISTS idx_agent_keys_agent ON agent_keys (agent_id);
     """),
+    (5, """
+    CREATE TABLE IF NOT EXISTS expected_bills (
+        agent_id TEXT NOT NULL,
+        payee TEXT NOT NULL,
+        reference_key TEXT NOT NULL,
+        bill_json TEXT NOT NULL,
+        added_at DOUBLE PRECISION NOT NULL,
+        PRIMARY KEY (agent_id, payee, reference_key)
+    );
+    CREATE TABLE IF NOT EXISTS permissions (
+        seq BIGINT PRIMARY KEY,
+        status TEXT NOT NULL,
+        at DOUBLE PRECISION NOT NULL,
+        permission_json TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS receipts (
+        seq BIGINT PRIMARY KEY,
+        hash TEXT NOT NULL,
+        signature TEXT NOT NULL
+    );
+    """),
 ]
 
 # SQLite keeps its self-contained DDL: local files are disposable dev state.
@@ -662,13 +685,37 @@ _SQLITE_DDL = """
     );
     CREATE INDEX IF NOT EXISTS idx_tickets_status ON intervention_tickets (status, opened_at);
     CREATE INDEX IF NOT EXISTS idx_tickets_pipeline ON intervention_tickets (pipeline_id);
+
+    CREATE TABLE IF NOT EXISTS expected_bills (
+        agent_id TEXT NOT NULL,
+        payee TEXT NOT NULL,
+        reference_key TEXT NOT NULL,
+        bill_json TEXT NOT NULL,
+        added_at REAL NOT NULL,
+        PRIMARY KEY (agent_id, payee, reference_key)
+    );
+    CREATE TABLE IF NOT EXISTS permissions (
+        seq INTEGER PRIMARY KEY,
+        status TEXT NOT NULL,
+        at REAL NOT NULL,
+        permission_json TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS receipts (
+        seq INTEGER PRIMARY KEY,
+        hash TEXT NOT NULL,
+        signature TEXT NOT NULL
+    );
 """
 
 
 class Store:
-    def __init__(self, path: str | Path | None = None):
+    def __init__(self, path: str | Path | None = None, *, disposable: bool = True):
+        """`disposable=False` is for a company's own records: an old file is
+        refused rather than dropped, and every commit reaches the disk before the
+        answer leaves."""
         target = str(path) if path is not None else config.database_url()
         self.path = target
+        self.disposable = disposable
         self._write_lock = threading.RLock()
         if config.is_postgres_url(target):
             self.backend = "postgres"
@@ -676,7 +723,7 @@ class Store:
             self._migrate_pg()
         else:
             self.backend = "sqlite"
-            self._db = _Sqlite(target)
+            self._db = _Sqlite(target, durable=not disposable)
             self._migrate_sqlite()
 
     # -- schema ------------------------------------------------------------
@@ -688,6 +735,9 @@ class Store:
 
         existing = {r["name"] for r in db.execute(
             "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if current < SCHEMA_VERSION and "audit" in existing and not self.disposable:
+            raise RuntimeError(f"{self.path} was written by an older version (schema {current}, "
+                               f"this one needs {SCHEMA_VERSION}). It has not been changed.")
         if current < SCHEMA_VERSION and ("audit" in existing or "policies" in existing):
             # The audit record shape (and therefore its hash coverage) changed.
             # Carrying old records forward would make verify_chain fail for a
@@ -1018,6 +1068,18 @@ class Store:
             self._db.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
             self._commit()
 
+    def delete_sessions(self, username: str) -> None:
+        with self._write_lock:
+            self._db.execute("DELETE FROM sessions WHERE username = ?", (username,))
+            self._commit()
+
+    def delete_operator(self, username: str) -> None:
+        """The account and every session it has open."""
+        with self._write_lock:
+            self._db.execute("DELETE FROM sessions WHERE username = ?", (username,))
+            self._db.execute("DELETE FROM operators WHERE username = ?", (username,))
+            self._commit()
+
     def purge_expired_sessions(self, now: float) -> None:
         with self._write_lock:
             self._db.execute("DELETE FROM sessions WHERE expires_at < ?", (now,))
@@ -1079,6 +1141,68 @@ class Store:
                     "DO UPDATE SET amount_usd = spend_ledger.amount_usd + excluded.amount_usd",
                     (day, scope_type, scope_key, amount))
             self._commit()
+
+    # -- bills the company expects -----------------------------------------
+    def save_bill(self, bill: ExpectedBill) -> None:
+        with self._write_lock:
+            self._db.execute(
+                "INSERT INTO expected_bills (agent_id, payee, reference_key, bill_json, added_at) "
+                "VALUES (?,?,?,?,?) ON CONFLICT(agent_id, payee, reference_key) DO UPDATE SET "
+                "bill_json=excluded.bill_json, added_at=excluded.added_at",
+                (bill.agent_id, bill.payee, normalize_account(bill.reference),
+                 bill.model_dump_json(), bill.added_at))
+            self._commit()
+
+    def bill(self, agent_id: str, payee: str, reference: str) -> Optional[ExpectedBill]:
+        row = self._db.execute(
+            "SELECT bill_json FROM expected_bills WHERE agent_id=? AND payee=? AND reference_key=?",
+            (agent_id, payee, normalize_account(reference))).fetchone()
+        return ExpectedBill.model_validate_json(row["bill_json"]) if row else None
+
+    def bills(self, agent_id: str) -> list[ExpectedBill]:
+        return [ExpectedBill.model_validate_json(r["bill_json"]) for r in self._db.execute(
+            "SELECT bill_json FROM expected_bills WHERE agent_id=? ORDER BY added_at, payee, "
+            "reference_key", (agent_id,)).fetchall()]
+
+    def delete_bill(self, agent_id: str, payee: str, reference: str) -> None:
+        with self._write_lock:
+            self._db.execute(
+                "DELETE FROM expected_bills WHERE agent_id=? AND payee=? AND reference_key=?",
+                (agent_id, payee, normalize_account(reference)))
+            self._commit()
+
+    # -- permissions given without paying ----------------------------------
+    def save_permission(self, p: Permission) -> None:
+        with self._write_lock:
+            self._db.execute(
+                "INSERT INTO permissions (seq, status, at, permission_json) VALUES (?,?,?,?) "
+                "ON CONFLICT(seq) DO UPDATE SET status=excluded.status, "
+                "permission_json=excluded.permission_json",
+                (p.seq, p.status, p.at, p.model_dump_json()))
+            self._commit()
+
+    def permission(self, seq: int) -> Optional[Permission]:
+        row = self._db.execute("SELECT permission_json FROM permissions WHERE seq=?",
+                               (seq,)).fetchone()
+        return Permission.model_validate_json(row["permission_json"]) if row else None
+
+    def unsettled_permissions(self, before: float) -> list[Permission]:
+        """Ones whose payment failed, and ones nobody has reported on since `before`."""
+        return [Permission.model_validate_json(r["permission_json"]) for r in self._db.execute(
+            "SELECT permission_json FROM permissions WHERE status='failed' OR "
+            "(status IN ('started','approved') AND at < ?) ORDER BY seq", (before,)).fetchall()]
+
+    # -- receipts ----------------------------------------------------------
+    def save_receipt(self, receipt: dict) -> None:
+        with self._write_lock:
+            self._db.execute("INSERT INTO receipts (seq, hash, signature) VALUES (?,?,?) "
+                             "ON CONFLICT(seq) DO NOTHING",
+                             (receipt["seq"], receipt["hash"], receipt["signature"]))
+            self._commit()
+
+    def receipts(self) -> list[dict]:
+        return [dict(r) for r in self._db.execute(
+            "SELECT seq, hash, signature FROM receipts ORDER BY seq").fetchall()]
 
     # -- counterparties ----------------------------------------------------
     def load_counterparties(self) -> dict[tuple[str, str], dict]:
@@ -1476,7 +1600,7 @@ class Store:
                   "ledger_entries", "revocations", "idempotency",
                   "chain_checkpoints", "offline_grants", "control_state",
                   "journeys", "downstream_readiness", "agent_tasks",
-                  "intervention_tickets"]
+                  "intervention_tickets", "permissions", "receipts"]
         with self._write_lock:
             for table in tables:
                 self._db.execute(f"DELETE FROM {table}")

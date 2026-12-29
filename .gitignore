@@ -1,6 +1,8 @@
 __pycache__/
 *.pyc
 .env
+aegis-data/
+keys.json
 backend/.env
 backend/aegis.db
 backend/aegis.db-shm

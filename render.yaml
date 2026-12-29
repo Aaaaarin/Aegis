@@ -1,4 +1,8 @@
-# Render blueprint for Aegis. Backend + console on one web service, Postgres on
+# Render blueprint for the hackathon console and the public demo. To put only the demo
+# online, follow docs/GOING-ONLINE.md instead of using this file as a Blueprint. For a
+# company's own copy, see docs/COMPANY-SETUP.md.
+#
+# Aegis. Backend + console on one web service, Postgres on
 # Supabase (set AEGIS_DATABASE_URL to the Supabase session-pooler connection
 # string). The web service alone is a complete deployment: with no external agent
 # workers, the journey engine's inline executor runs each stage in-process,

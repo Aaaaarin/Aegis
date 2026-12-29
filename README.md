@@ -16,28 +16,46 @@ python -m venv .venv
 .venv/bin/python -m uvicorn public_app:app --app-dir backend --port 8000
 ```
 
-Open http://127.0.0.1:8000 and run the attack. That is one folder of about 45 MB
+Open http://127.0.0.1:8000 and run the attack. That is one folder of about 60 MB
 with nothing installed globally. Delete `.venv` to remove it.
 
 Each visitor gets a private sandbox with three ready-made policies (vendor bills,
-refunds, payroll), 13 cases to run, an approval queue, a stop button and a signed
-log. The agent on the page is scripted to believe everything it reads, on purpose:
+refunds, payroll), 14 cases to run, room for their own vendor, bills and limits, an
+approval queue, a stop button and a signed log. The agent on the page is scripted to believe everything it reads, on purpose:
 the checks have to hold when the model has been fooled.
 
+## Run it for your company
+
+The demo is the product with invented vendors. `backend/company_app.py` is the same
+code (`backend/desk.py`) with sign-in, a database, and your own vendors, bills,
+limits and people. One process, one folder of data, no other services:
+[docs/COMPANY-SETUP.md](docs/COMPANY-SETUP.md) goes from nothing to a first checked
+payment.
+
 ## Put it in front of your agent
+
+Keep the payment code you have. Aegis checks each call, and your function runs only
+on a yes:
 
 ```python
 from aegis_guard import Aegis        # one file, no dependencies: sdk/aegis_guard.py
 
 aegis = Aegis("https://your-aegis", key="...")
-answer = aegis.request("payment.initiate", payee="Tamarind Hosting",
-                       amount=20000, reference="TH-3001")
-print(answer.outcome, answer.message, answer.payment)
+
+@aegis.guard("payment.initiate")
+def pay(payee, amount, reference, account=None):
+    ...                              # your payment code; account is the one on file
 ```
 
-`@aegis.guard("refund.issue")` wraps a function of your own so it runs only on a
-yes. `sdk/aegis_mcp.py` does the same for any agent that speaks MCP. If Aegis can't
-be reached, the answer is no.
+Aegis pays nothing in that mode, so nothing is paid twice. When a person has to
+decide, the call raises `Waiting`; `error.resume()` waits for them and then runs your
+function once, or use `guard(..., wait=600)`. If your function fails, the invoice stays
+used up until a person says it can be asked for again, because a failure can be a
+lost reply.
+
+With a payment rail connected, `aegis.request(...)` has Aegis make the payment, and the
+agent never holds a payment key. `sdk/aegis_mcp.py` does either for an agent that
+speaks MCP. If Aegis can't be reached, the answer is no.
 
 ## What it checks before money moves
 
@@ -45,8 +63,9 @@ be reached, the answer is no.
 |---|---|
 | Verified payees, each with one account on file | "Our bank details changed", unknown vendors, look-alike names |
 | One payment per invoice, order or payslip | The same bill sent twice |
+| Bills matched to the ones you're expecting, by vendor, number and amount | An invented bill from a vendor you do pay |
 | A person decides above a line that counts the whole day | Splitting a payment to stay under the approval limit |
-| Per payment, per payee, per agent and fleet limits | A runaway or an extra zero |
+| Limits per payment, per agent a day, and per payee a day, a month or in all | A runaway or an extra zero |
 | Stop button, and an automatic pause after repeated refusals | An agent that keeps trying |
 | Signed receipts over a hash-chained log | Someone with the database rewriting history |
 
@@ -55,8 +74,9 @@ be reached, the answer is no.
 - **Real:** every check above, approvals, the stop button, the signed log, the client files.
 - **Pretend by default:** the bank. With RazorpayX **test** keys, allowed payments are
   created in Razorpay's test mode and refused ones never reach it. Live keys are refused.
-- **Not done:** a language model being fooled live on the page, a live-money rail,
-  company sign-in for operators, and running more than one gateway process.
+- **Not done:** a language model being fooled live on the page, a live-money rail
+  (your own code pays instead), sign-in through a company's Google or Microsoft
+  accounts, a second person confirming a rule change, and running more than one process.
 
 Going online: [docs/GOING-ONLINE.md](docs/GOING-ONLINE.md). More:
 [architecture](docs/ARCHITECTURE.md), [NIST AI RMF mapping](docs/NIST-mapping.md).
@@ -65,8 +85,9 @@ Going online: [docs/GOING-ONLINE.md](docs/GOING-ONLINE.md). More:
 
 # The full console
 
-Everything below describes the operator console and the credit-card fleet it was
-first built for. Run it with `requirements.txt` and `python -m uvicorn main:app`
+Everything below describes the hackathon's operator console and the credit-card fleet
+it was built for. It runs on the same gate, but it is a showcase: a company starts with
+[docs/COMPANY-SETUP.md](docs/COMPANY-SETUP.md) instead. Run it with `requirements.txt` and `python -m uvicorn main:app`
 from `backend/`; the console is at `/console`. Its demo accounts have published
 passwords, so keep it off the public internet.
 

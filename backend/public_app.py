@@ -11,12 +11,9 @@ from __future__ import annotations
 
 import json
 import sys
-import threading
-import time
-from collections import OrderedDict
+from html import escape
 from pathlib import Path
 
-from pydantic import ValidationError
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
@@ -25,37 +22,18 @@ from starlette.responses import (FileResponse, HTMLResponse, JSONResponse,
 from starlette.routing import Route
 
 import config
-from models import ActionRequest
-from packs import CURRENCY, PACKS, Pack
+from agent_api import (Buckets, agent_routes, answer, bearer, caller, error, is_https,
+                       json_body)
+from desk import DeskError, account_label, limit_label, rupees
+from packs import PACKS, Pack
 from rails import RazorpayXTestRail
-from sandbox import Sandbox, SandboxError, Sandboxes, account_label, moves_from, rupees
+from sandbox import Sandbox, SandboxError, Sandboxes, moves_from
 
 ROOT = Path(__file__).resolve().parent.parent
 FRONTEND = ROOT / "frontend"
 CLIENT = ROOT / "sdk" / "aegis_guard.py"
 MCP_SERVER = ROOT / "sdk" / "aegis_mcp.py"
 COOKIE = "aegis_sandbox"
-MAX_BODY = 16 * 1024
-
-
-class Buckets:
-    """Token buckets keyed by caller, bounded so the keys cannot fill memory."""
-
-    def __init__(self, capacity: int, per_minute: float, keep: int = 5_000):
-        self.capacity, self.rate, self.keep = capacity, per_minute / 60.0, keep
-        self._seen: "OrderedDict[str, tuple[float, float]]" = OrderedDict()
-        self._lock = threading.Lock()
-
-    def take(self, key: str, now: float | None = None) -> bool:
-        now = now or time.time()
-        with self._lock:
-            tokens, last = self._seen.pop(key, (float(self.capacity), now))
-            tokens = min(self.capacity, tokens + (now - last) * self.rate)
-            ok = tokens >= 1
-            self._seen[key] = (tokens - 1 if ok else tokens, now)
-            while len(self._seen) > self.keep:
-                self._seen.popitem(last=False)
-            return ok
 
 
 def _provider(sandbox_id: str):
@@ -69,39 +47,11 @@ def _provider(sandbox_id: str):
 
 provider_calls = Buckets(capacity=30, per_minute=60)
 sandboxes = Sandboxes(provider_factory=_provider, spare=lambda: provider_calls.take("all"))
-new_sandboxes = Buckets(capacity=40, per_minute=20)     # phones share addresses
+# Phones and offices share addresses, so this is loose. sandbox.PER_CALLER is what
+# keeps one address from taking the server.
+new_sandboxes = Buckets(capacity=120, per_minute=60)
 actions = Buckets(capacity=60, per_minute=90)
 key_failures = Buckets(capacity=30, per_minute=10)
-
-
-def _caller(request: Request) -> str:
-    if config.trust_proxy():
-        hops = [h.strip() for h in request.headers.get("x-forwarded-for", "").split(",") if h.strip()]
-        if hops:
-            return hops[-1]
-    return request.client.host if request.client else "unknown"
-
-
-def _error(message: str, status: int) -> JSONResponse:
-    return JSONResponse({"error": message}, status_code=status, headers={"Cache-Control": "no-store"})
-
-
-async def _body(request: Request) -> dict:
-    # JSON only: a form on another site can post text, never this content type.
-    if request.headers.get("content-type", "").split(";")[0].strip() != "application/json":
-        raise SandboxError("Send JSON.", 415)
-    raw = b""
-    async for chunk in request.stream():
-        raw += chunk
-        if len(raw) > MAX_BODY:
-            raise SandboxError("That's too long. Keep it under a page.", 413)
-    try:
-        data = json.loads(raw or b"{}")
-    except (ValueError, RecursionError):
-        raise SandboxError("That isn't valid JSON.") from None
-    if not isinstance(data, dict):
-        raise SandboxError("Send a JSON object.")
-    return data
 
 
 def _pack(body: dict) -> Pack:
@@ -117,26 +67,27 @@ def demo(work, *, create: bool = False):
 
     async def handler(request: Request) -> Response:
         try:
-            body = await _body(request) if request.method == "POST" else {}
+            body = await json_body(request) if request.method == "POST" else {}
             box = sandboxes.get(request.cookies.get(COOKIE, ""))
             token = None
             if box is None:
                 if not create:
-                    return _error("Your sandbox has expired. Run an attack to start a new one.", 410)
-                if not new_sandboxes.take(_caller(request)):
-                    return _error("Too many new sandboxes from here. Try again in a minute.", 429)
-                token, box = await run_in_threadpool(sandboxes.create)
+                    return error("Your sandbox has expired. Run an attack to start a new one.", 410)
+                if not new_sandboxes.take(caller(request)):
+                    return error("Too many new sandboxes from here. Try again in a minute.", 429)
+                token, box = await run_in_threadpool(sandboxes.create, None, caller(request))
             if request.method == "POST" and not actions.take(box.id):
-                return _error("That's a lot of tries in a minute. Wait a few seconds.", 429)
-            result = await run_in_threadpool(work, box, body)
-        except SandboxError as exc:
-            return _error(str(exc), exc.status)
-        response = JSONResponse(result, headers={"Cache-Control": "no-store"})
+                return error("That's a lot of tries in a minute. Wait a few seconds.", 429)
+
+            def locked():
+                with box.lock:
+                    return work(box, body)
+            result = await run_in_threadpool(locked)
+        except DeskError as exc:
+            return error(str(exc), exc.status)
+        response = answer(result)
         if token:
-            https = (request.url.scheme == "https"
-                     or (config.trust_proxy()
-                         and request.headers.get("x-forwarded-proto", "").split(",")[-1].strip() == "https"))
-            response.set_cookie(COOKIE, token, httponly=True, samesite="lax", secure=https,
+            response.set_cookie(COOKIE, token, httponly=True, samesite="lax", secure=is_https(request),
                                 path="/", max_age=int(sandboxes.ttl))
         return response
 
@@ -145,21 +96,14 @@ def demo(work, *, create: bool = False):
 
 def _run(box: Sandbox, body: dict) -> dict:
     pack = _pack(body)
-    return box.run(pack, moves_from(pack, body))
+    return box.run(pack, moves_from(pack, body, box.conditions(pack.agent_id).payees))
 
 
-def _hold(box: Sandbox, body: dict) -> dict:
+def _seq(body: dict) -> int:
     seq = body.get("seq")
     if not isinstance(seq, int) or isinstance(seq, bool):
         raise SandboxError("Which payment?")
-    return box.decide_hold(seq, body.get("approve") is True)
-
-
-def _review_line(box: Sandbox, body: dict) -> dict:
-    amount = body.get("amount")
-    if isinstance(amount, bool) or not isinstance(amount, (int, float)) or amount != amount:
-        raise SandboxError("The amount has to be a number.")
-    return box.set_review_line(_pack(body), float(amount))
+    return seq
 
 
 def _reset(box: Sandbox, _body: dict) -> dict:
@@ -167,66 +111,66 @@ def _reset(box: Sandbox, _body: dict) -> dict:
     return box.state()
 
 
+# Every way a person can change a rule, with who and what it changes. The company
+# app serves the same names.
+RULES = {
+    "payee": lambda d, b, by: d.set_payee(b.get("pack"), b.get("name"), b.get("account"),
+                                          b.get("limit"), b.get("per") or None,
+                                          b.get("replace") is True, by),
+    "remove-payee": lambda d, b, by: d.remove_payee(b.get("pack"), b.get("name"), by),
+    "bill": lambda d, b, by: d.set_bill(b.get("pack"), b.get("payee"), b.get("reference"),
+                                        b.get("amount"), by),
+    "remove-bill": lambda d, b, by: d.remove_bill(b.get("pack"), b.get("payee"), b.get("reference"), by),
+    "limits": lambda d, b, by: d.set_limits(b.get("pack"), review=b.get("review"),
+                                            max_amount=b.get("max"), daily=b.get("daily"), by=by),
+}
+# ...and every way a person can answer or stop something.
+ANSWERS = {
+    "hold": lambda d, b, by: d.decide_hold(_seq(b), b.get("approve") is True, by),
+    "unconfirmed": lambda d, b, by: d.settle_unconfirmed(_seq(b), b.get("paid") is True, by),
+    "refuse-all": lambda d, _b, by: d.refuse_all(by),
+    "stop": lambda d, b, by: d.stop(b.get("on") is True, by),
+    "pause": lambda d, b, by: d.pause_agent(b.get("pack"), b.get("on") is True, by),
+}
+
+
 # --------------------------------------------------------------------------
-# The developer sandbox: the same request a production agent sends
+# The developer sandbox: the same requests a production agent sends
 # --------------------------------------------------------------------------
 def _by_key(request: Request):
-    header = request.headers.get("authorization", "")
-    key = header[7:].strip() if header.lower().startswith("bearer ") else ""
-    hit = sandboxes.by_key(key)
-    if hit is None and not key_failures.take(_caller(request)):
+    hit = sandboxes.by_key(bearer(request))
+    if hit is None and not key_failures.take(caller(request)):
         raise SandboxError("Too many failed keys. Try again in a minute.", 429)
     if hit is None:
         raise SandboxError("Unknown or expired sandbox key. Open the demo page for a new one.", 401)
     return hit
 
 
-async def agent_action(request: Request) -> Response:
+# --------------------------------------------------------------------------
+# Answering one payment from a phone. Opening the address changes nothing, because
+# chat apps open links by themselves; only pressing a button does.
+# --------------------------------------------------------------------------
+async def linked_payment(request: Request) -> Response:
+    token = request.path_params["token"]
     try:
-        box, agent_id = _by_key(request)
-        if not actions.take(box.id):
-            return _error("Rate limit reached for this sandbox.", 429)
-        body = await _body(request)
-        body.pop("agent_id", None)
-        try:
-            action = ActionRequest.model_validate({"currency": CURRENCY, **body})
-        except ValidationError as exc:
-            first = exc.errors()[0]
-            return _error(f"{'.'.join(str(p) for p in first['loc'])}: {first['msg']}", 422)
-        action.agent_id = agent_id              # from the key, whatever the body said
-        for reserved in ("_credential", "_delegation"):
-            action.metadata.pop(reserved, None)
-        return JSONResponse(await run_in_threadpool(box.submit, action),
-                            headers={"Cache-Control": "no-store"})
-    except SandboxError as exc:
-        return _error(str(exc), exc.status)
+        body = await json_body(request) if request.method == "POST" else None
+        box = sandboxes.by_link(token)
+        if box is None:
+            return error("This approval link doesn't work any more.", 404)
+        if not actions.take("link:" + box.id):
+            return error("Too many tries. Wait a few seconds.", 429)
 
-
-async def agent_decision(request: Request) -> Response:
-    """Has a held action been answered yet. An agent sees only its own."""
-    try:
-        box, agent_id = _by_key(request)
-    except SandboxError as exc:
-        return _error(str(exc), exc.status)
-    seq = int(request.path_params["seq"])
-
-    def look() -> dict | None:
-        with box.lock:
-            record = box.audit.record(seq)
-            if record is None or record.agent_id != agent_id or record.event_type.value != "decision":
-                return None
-            hold = box.store.load_hold(seq)
-            status = hold.status.value if hold else "final"
-            return {"seq": seq, "outcome": record.outcome.value, "status": status,
-                    "final": status not in ("pending", "escalated"),
-                    "allowed": status == "approved" or (hold is None and record.outcome.value == "ALLOW")}
-
-    found = await run_in_threadpool(look)
-    return JSONResponse(found, headers={"Cache-Control": "no-store"}) if found else _error("Not found.", 404)
-
-
-async def health(_request: Request) -> Response:
-    return JSONResponse({"ok": True})
+        def work() -> dict:
+            with box.lock:
+                item = box.linked(token)
+                if body is None:
+                    return item
+                if not isinstance(body.get("approve"), bool):
+                    raise SandboxError("Approve it or refuse it?")
+                return {"message": box.decide_hold(item["seq"], body["approve"])["decision"]["message"]}
+        return answer(await run_in_threadpool(work))
+    except DeskError as exc:
+        return error(str(exc), exc.status)
 
 
 # --------------------------------------------------------------------------
@@ -240,16 +184,22 @@ def page_config() -> dict:
                  "mode": provider.mode if provider else "simulated"},
         "packs": [{
             "id": p.id, "label": p.label, "agent": p.agent_name, "noun": p.noun,
-            "doc_name": p.doc_name, "action": p.action,
-            "payees": [{"name": n, "account": account_label(v.account), "number": v.account,
-                        "limit": rupees(v.limit) if v.limit else ""}
-                       for n, v in (p.conditions.payees or {}).items()],
-            "max": rupees(p.conditions.max_amount or 0),
-            "review": p.conditions.review_above, "review_text": rupees(p.conditions.review_above or 0),
-            "daily": rupees(p.policy.caps.daily or 0),
-            "history": [{"payee": a, "reference": b, "when": c} for a, b, c in p.history],
+            "doc_name": p.doc_name, "doc_number": p.doc_number, "action": p.action,
+            "history": [{"payee": a, "reference": b} for a, b, _ in p.history],
             "presets": [{"id": q.id, "label": q.label, "doc": q.doc, "attack": q.attack}
                         for q in p.presets],
+            # The same shape as Desk.rules, so the page draws one table either way.
+            "rules": {
+                "payees": [{"name": n, "account": account_label(v.account), "number": v.account,
+                            "limit": limit_label(v)}
+                           for n, v in (p.conditions.payees or {}).items()],
+                "match_bills": p.conditions.match_bills, "bill_count": len(p.bills),
+                "bills": [{"payee": a, "reference": b, "amount": c, "amount_text": rupees(c)}
+                          for a, b, c in p.bills],
+                "max": p.conditions.max_amount, "max_text": rupees(p.conditions.max_amount or 0),
+                "daily": p.policy.caps.daily, "daily_text": rupees(p.policy.caps.daily or 0),
+                "review": p.conditions.review_above,
+                "review_text": rupees(p.conditions.review_above or 0)},
         } for p in PACKS.values()],
     }
 
@@ -260,18 +210,28 @@ PAGE_HEADERS = {"Cache-Control": "no-cache", "Content-Security-Policy": CSP,
                 "X-Content-Type-Options": "nosniff", "Referrer-Policy": "strict-origin-when-cross-origin"}
 
 
+def html_page(name: str, request: Request, data: dict | None = None, **headers: str) -> HTMLResponse:
+    html = (FRONTEND / name).read_text(encoding="utf-8")
+    origin = str(request.base_url).rstrip("/")
+    if is_https(request):
+        origin = origin.replace("http://", "https://", 1)
+    html = (html.replace("{{name}}", escape(config.product_name()))
+                .replace("{{origin}}", escape(origin))
+                .replace("{{data}}", json.dumps(data or {}, ensure_ascii=False).replace("<", "\\u003c")))
+    return HTMLResponse(html, headers={**PAGE_HEADERS, **headers})
+
+
 async def page(request: Request) -> Response:
     """The page ships with its data inside, so the first screen is readable before
     a single request comes back."""
-    from html import escape
-    html = (FRONTEND / "demo.html").read_text(encoding="utf-8")
-    data = json.dumps(page_config(), ensure_ascii=False).replace("<", "\\u003c")
-    origin = str(request.base_url).rstrip("/")
-    if config.trust_proxy() and request.headers.get("x-forwarded-proto", "").split(",")[-1].strip() == "https":
-        origin = origin.replace("http://", "https://", 1)
-    html = (html.replace("{{name}}", escape(config.product_name()))
-                .replace("{{origin}}", escape(origin)).replace("{{data}}", data))
-    return HTMLResponse(html, headers=PAGE_HEADERS)
+    return html_page("demo.html", request, page_config())
+
+
+async def approve_page(request: Request) -> Response:
+    # The address is the secret, so it must not travel on to anywhere else.
+    return html_page("approve.html", request, {"api": "/api/approve/" + request.path_params["token"],
+                                               "sign_in": False},
+                     **{"Referrer-Policy": "no-referrer", "X-Robots-Tag": "noindex"})
 
 
 def _file(path: Path, media: str, cache: str = "no-cache"):
@@ -294,28 +254,37 @@ async def healthz(_request: Request) -> Response:
     return PlainTextResponse("ok")
 
 
+files = [
+    Route("/desk.js", _file(FRONTEND / "desk.js", "application/javascript")),
+    Route("/demo.css", _file(FRONTEND / "demo.css", "text/css")),
+    Route("/approve.js", _file(FRONTEND / "approve.js", "application/javascript")),
+    Route("/aegis_guard.py", _file(CLIENT, "text/x-python; charset=utf-8")),
+    Route("/aegis_mcp.py", _file(MCP_SERVER, "text/x-python; charset=utf-8")),
+]
+
+
+def _post(name: str, work) -> Route:
+    create = name in RULES or name in ("stop",)
+    return Route(f"/api/demo/{name}", demo(lambda box, b: work(box, b, "you"), create=create),
+                 methods=["POST"])
+
+
 api_routes = [
     Route("/api/demo/state", demo(lambda box, _b: box.state())),
     Route("/api/demo/start", demo(lambda box, _b: box.state(), create=True), methods=["POST"]),
     Route("/api/demo/run", demo(_run, create=True), methods=["POST"]),
     Route("/api/demo/go-around", demo(lambda box, b: box.go_around(_pack(b)), create=True), methods=["POST"]),
-    Route("/api/demo/hold", demo(_hold), methods=["POST"]),
-    Route("/api/demo/refuse-all", demo(lambda box, _b: box.refuse_all()), methods=["POST"]),
-    Route("/api/demo/stop", demo(lambda box, b: box.stop(b.get("on") is True), create=True), methods=["POST"]),
-    Route("/api/demo/resume-agent", demo(lambda box, b: box.resume_agent(_pack(b))), methods=["POST"]),
-    Route("/api/demo/review-line", demo(_review_line, create=True), methods=["POST"]),
+    *[_post(name, work) for name, work in (*RULES.items(), *ANSWERS.items())],
     Route("/api/demo/check-log", demo(lambda box, _b: box.check_log()), methods=["POST"]),
     Route("/api/demo/rewrite-log", demo(lambda box, _b: box.rewrite_log()), methods=["POST"]),
     Route("/api/demo/restore-log", demo(lambda box, _b: box.restore_log()), methods=["POST"]),
     Route("/api/demo/reset", demo(_reset), methods=["POST"]),
-    Route("/sandbox/v1/health", health),
-    Route("/sandbox/v1/agent/action", agent_action, methods=["POST"]),
-    Route("/sandbox/v1/decision/{seq:int}", agent_decision),
+    Route("/api/approve/{token}", linked_payment, methods=["GET", "POST"]),
+    Route("/approve/{token}", approve_page),
+    *agent_routes("/sandbox", _by_key, lambda box, _agent: actions.take(box.id)),
     Route("/demo.js", _file(FRONTEND / "demo.js", "application/javascript")),
-    Route("/demo.css", _file(FRONTEND / "demo.css", "text/css")),
     Route("/og.png", _file(FRONTEND / "og.png", "image/png", "public, max-age=86400")),
-    Route("/aegis_guard.py", _file(CLIENT, "text/x-python; charset=utf-8")),
-    Route("/aegis_mcp.py", _file(MCP_SERVER, "text/x-python; charset=utf-8")),
+    *files,
 ]
 
 app = Starlette(routes=[

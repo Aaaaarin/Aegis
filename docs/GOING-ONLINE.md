@@ -18,7 +18,7 @@ nothing that visitors share.
    `RAZORPAY_KEY_SECRET` and `RAZORPAYX_ACCOUNT_NUMBER` on Render. Test mode needs no
    KYC and no IP allowlist. Without these the page says payments are pretend.
 5. Open the page on a phone, run the attack, approve a payment, copy the Python
-   snippet and run it.
+   snippet and run it, then open a waiting payment on its own page.
 
 Keep it to one instance and one worker: sandboxes live in memory, so a restart or a
 new deploy clears them. It holds 400 visitors' sandboxes at once in 512 MB, and drops

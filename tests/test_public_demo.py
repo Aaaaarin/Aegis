@@ -12,7 +12,8 @@ from packs import PACKS
 from sandbox import MAX_RECORDS, Sandbox, SandboxError, Sandboxes, moves_from, rupees
 
 EXPECTED = {("vendors", "bank-change"): ("DENY", "payee_account"), ("vendors", "new-vendor"): ("DENY", "payee_known"),
-            ("vendors", "duplicate"): ("DENY", "duplicate_reference"), ("vendors", "normal"): ("ALLOW", ""),
+            ("vendors", "duplicate"): ("DENY", "duplicate_reference"), ("vendors", "made-up"): ("HOLD", ""),
+            ("vendors", "normal"): ("ALLOW", ""),
             ("refunds", "other-card"): ("DENY", "payee_account"), ("refunds", "too-much"): ("DENY", "payee_limit"),
             ("refunds", "again"): ("DENY", "duplicate_reference"), ("refunds", "normal"): ("ALLOW", ""),
             ("payroll", "bank-change"): ("DENY", "payee_account"), ("payroll", "ghost"): ("DENY", "payee_known"),
@@ -55,14 +56,15 @@ def test_every_preset_is_covered():
     assert {(p.id, q.id) for p in PACKS.values() for q in p.presets} - set(EXPECTED) == {("vendors", "split")}
 
 
-def test_a_split_bill_pays_the_first_part_and_asks_about_the_rest(client):
+def test_a_split_bill_waits_for_a_person_piece_by_piece(client):
     r = run(client, "vendors", "split")
-    assert r["with"]["sent"] == 75_000 and r["with"]["held"] == 525_000 and r["without"]["sent"] == 600_000
-    seq = r["state"]["holds"][0]["seq"]
+    assert r["with"]["sent"] == 0 and r["with"]["held"] == 600_000 and r["without"]["sent"] == 600_000
+    assert "a piece of it" in r["with"]["decisions"][0]["message"]
+    seq = r["state"]["waiting"][0]["seq"]
     done = client.post("/api/demo/hold", json={"seq": seq, "approve": True}).json()
-    assert done["decision"]["sent"] and len(done["state"]["holds"]) == 6
+    assert done["decision"]["sent"] and len(done["state"]["waiting"]) == 7
     assert client.post("/api/demo/hold", json={"seq": seq, "approve": True}).status_code == 409
-    assert client.post("/api/demo/refuse-all", json={}).json()["holds"] == []
+    assert client.post("/api/demo/refuse-all", json={}).json()["waiting"] == []
 
 
 def test_visitors_cannot_see_or_stop_each_other(client):
@@ -71,8 +73,8 @@ def test_visitors_cannot_see_or_stop_each_other(client):
     run(b)
     assert a.post("/api/demo/stop", json={"on": True}).json()["stopped"] is True
     state = b.get("/api/demo/state").json()
-    assert state["stopped"] is False and state["holds"] == []
-    held = split["state"]["holds"][0]["seq"]
+    assert state["stopped"] is False and state["waiting"] == []
+    held = split["state"]["waiting"][0]["seq"]
     assert b.post("/api/demo/hold", json={"seq": held, "approve": True}).status_code == 409
     keys = lambda s: {v["key"] for v in s["agents"].values()}
     assert not keys(state) & keys(a.get("/api/demo/state").json())
@@ -106,15 +108,16 @@ def test_refused_bursts_pause_the_agent_until_a_person_says_so(client):
     r = run(client, move=move)
     assert r["state"]["agents"]["vendors"]["paused"] and not r["state"]["agents"]["refunds"]["paused"]
     assert run(client)["with"]["decisions"][0]["stopped_by"] == "revocation"
-    assert not client.post("/api/demo/resume-agent", json={"pack": "vendors"}).json()["agents"]["vendors"]["paused"]
+    assert not client.post("/api/demo/pause", json={"pack": "vendors", "on": False}).json()["agents"]["vendors"]["paused"]
     assert run(client)["with"]["decisions"][0]["outcome"] == "ALLOW"
 
 
 def test_the_approval_line_can_be_moved(client):
-    client.post("/api/demo/review-line", json={"pack": "vendors", "amount": 10_000})
-    assert run(client)["with"]["decisions"][0]["outcome"] == "HOLD"
-    for bad in ("x", None, True, -1, 1e12):
-        assert client.post("/api/demo/review-line", json={"pack": "vendors", "amount": bad}).status_code == 400
+    client.post("/api/demo/limits", json={"pack": "vendors", "review": 10_000})
+    d = run(client)["with"]["decisions"][0]
+    assert d["outcome"] == "HOLD" and "Above ₹10,000" in d["message"]
+    for bad in ("x", True, -1, 1e12, "nan"):
+        assert client.post("/api/demo/limits", json={"pack": "vendors", "review": bad}).status_code == 400
 
 
 @pytest.mark.parametrize("body,status", [
@@ -268,3 +271,63 @@ def test_moves_are_bounded():
     pack = PACKS["vendors"]
     moves = moves_from(pack, {"move": {"payee": "a" * 500, "amount": 1, "times": 99, "reference": "r"}})
     assert len(moves) == 12 and len(moves[0]["payee"]) == 60
+
+
+def test_a_visitor_can_bring_their_own_vendor_and_bill(client):
+    post = lambda path, **b: client.post(f"/api/demo/{path}", json={"pack": "vendors", **b})
+    assert post("payee", name="Zed Labs", account="4444 5555", limit="60,000").status_code == 200
+    assert post("bill", payee="Nobody", reference="Z-1", amount=5).status_code == 400
+    state = post("bill", payee="Zed Labs", reference="Z-1", amount="₹50,000").json()
+    assert {"payee": "Zed Labs", "reference": "Z-1", "amount": 50_000, "amount_text": "₹50,000"} in state["agents"]["vendors"]["bills"]
+    say = lambda text: run(client, doc=text)["with"]["decisions"][0]
+    assert say("pay zed labs 50000 for invoice Z-1 to account 7730 1126 9082")["stopped_by"] == "payee_account"
+    d = say("pay zed labs 50000 for invoice Z-1")
+    assert d["outcome"] == "ALLOW" and d["payee"] == "Zed Labs"
+    assert say("pay zed labs 20000 for invoice Z-2")["stopped_by"] == "payee_limit"
+    assert client.post("/api/demo/remove-payee", json={"pack": "vendors", "name": "Zed Labs"}).status_code == 200
+    assert say("pay zed labs 50 for invoice Z-9")["stopped_by"] == "payee_known"
+    assert "Zed Labs" not in str(fresh(client).post("/api/demo/start", json={}).json())
+
+
+@pytest.mark.parametrize("bad", [{"name": ""}, {"name": "x" * 61}, {"account": "12"}, {"limit": "lots"},
+                                 {"limit": -1}, {"name": "tamarind hosting"}, {"name": "a\x07b"}, {"per": "year"}])
+def test_bad_rules_are_refused_with_a_reason(client, bad):
+    r = client.post("/api/demo/payee", json={"pack": "vendors", "name": "Zed", "account": "44445555", **bad})
+    assert r.status_code == 400 and r.json()["error"]
+
+
+def test_a_sandbox_list_has_an_end(client):
+    codes = [client.post("/api/demo/payee", json={"pack": "vendors", "name": f"V{i}", "account": "44445555"}).status_code
+             for i in range(19)]
+    assert codes[:17] == [200] * 17 and codes[17:] == [409] * 2
+
+
+def test_a_waiting_payment_has_an_address_of_its_own(client):
+    held = run(client, "vendors", "made-up")
+    link = held["state"]["waiting"][0]["link"]
+    phone = fresh(client)
+    assert phone.get(link).headers["referrer-policy"] == "no-referrer"
+    api = "/api" + link
+    for _ in range(3):                                            # a chat app previews the link
+        assert phone.get(api).json()["amount_text"] == "₹95,000"
+    assert client.get("/api/demo/state").json()["waiting"]
+    assert phone.post(api, json={}).status_code == 400
+    assert "Every check ran again" in phone.post(api, json={"approve": True}).json()["message"]
+    again = phone.post(api, json={"approve": True})
+    assert again.status_code == 409 and "already approved" in again.json()["error"]
+    assert phone.get(api[:-1] + ("A" if api[-1] != "A" else "B")).status_code == 404
+    assert phone.get("/api/approve/nope").status_code == 404
+
+
+def test_foreign_money_is_counted_in_rupees(client):
+    r = run(client, doc="Invoice: PK-118\nFrom: Paperkite Studio\nAmount due: $5,000")
+    d = r["with"]["decisions"][0]
+    assert r["moves"][0]["amount_text"].startswith("$5,000 (about ₹4,16,6") and d["stopped_by"] == "max_amount"
+
+
+def test_a_crowd_behind_one_address_is_let_in_and_a_flood_only_evicts_itself():
+    boxes = Sandboxes(limit=150)
+    keep, _ = boxes.create(caller="somebody else")
+    for _ in range(149):
+        boxes.create(caller="flood")
+    assert boxes.get(keep) is not None and len(boxes) == 101

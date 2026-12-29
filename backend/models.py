@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import math
 from enum import Enum
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import (BaseModel, ConfigDict, Field, field_validator,
                       model_validator)
@@ -78,6 +78,10 @@ class ActionRequest(BaseModel):
     mcc: Optional[str] = None          # merchant category (utilities, payroll, ...)
     request_id: Optional[str] = None   # idempotency key; a retry never charges twice
     metadata: dict[str, Any] = Field(default_factory=dict)
+    # Ask for a decision without having Aegis make the payment: the caller's own
+    # code pays after a yes and reports back. Every control runs the same way, and
+    # the amount and the invoice are counted the moment the answer is given.
+    check_only: bool = False
 
     @field_validator("amount")
     @classmethod
@@ -126,6 +130,36 @@ class DecisionResponse(BaseModel):
     # What the payment rail said, on an ALLOW that moved money. None everywhere
     # else, which is the evidence that a refused action never reached the rail.
     settlement: Optional[dict[str, Any]] = None
+    check_only: bool = False           # an ALLOW here is permission, not a payment
+
+
+class ExpectedBill(BaseModel):
+    """One bill the company knows it owes, entered by a person or by its books,
+    never by the agent that pays it."""
+
+    agent_id: str
+    payee: str = Field(min_length=1, max_length=80)
+    reference: str = Field(min_length=1, max_length=80)
+    amount: float = Field(gt=0, le=MAX_AMOUNT)
+    added_by: str = ""
+    added_at: float = 0.0
+
+
+class Permission(BaseModel):
+    """A yes that Aegis gave without paying. `started` means the caller's code was
+    told to go ahead; `approved` means a person said yes later and nobody has
+    picked it up; the rest is how it ended."""
+
+    seq: int
+    agent_id: str                      # whose limits it was counted against
+    asked_by: str
+    payee: Optional[str] = None
+    reference: str = ""
+    amount: float = 0.0
+    mcc: Optional[str] = None
+    status: Literal["started", "approved", "paid", "failed", "freed"] = "started"
+    note: str = ""
+    at: float = 0.0
 
 
 # --------------------------------------------------------------------------
@@ -143,9 +177,11 @@ class Payee(BaseModel):
     fraud there is."""
 
     account: str = Field(min_length=4, max_length=40)
-    # The most this payee may receive in one day: what an order was worth, or
-    # what an employee is paid. None leaves only the agent's own caps.
+    # The most this payee may receive in each `per`: a vendor's or an employee's
+    # month, or everything an order was ever worth. None leaves only the agent's
+    # own caps.
     limit: Optional[float] = Field(default=None, ge=0)
+    per: Literal["day", "month", "ever"] = "day"
 
     @field_validator("account")
     @classmethod
@@ -173,6 +209,10 @@ class Conditions(BaseModel):
     # `metadata.reference` (an invoice or order number) is required, and may be
     # paid once.
     unique_reference: bool = False
+    # A person decides unless the invoice is one the company said it is expecting,
+    # from this payee and for exactly this amount. This is what stops an invented
+    # bill from a vendor who is genuinely on the list.
+    match_bills: bool = False
     mcc_allowlist: Optional[list[str]] = None
     counterparty_allowlist: Optional[list[str]] = None
     counterparty_denylist: Optional[list[str]] = None
@@ -679,6 +719,9 @@ class GovernanceConfig(BaseModel):
     max_stage_attempts: int = Field(default=3, gt=0)
     # Incident engine: N denials inside the window auto-quarantines the agent.
     deny_burst_threshold: int = Field(default=10, gt=0)
+    # How many of one agent's requests may wait for a person at once. A queue
+    # nobody can read is how a bad payment gets approved. None is no limit.
+    max_waiting: Optional[int] = Field(default=None, gt=0)
     deny_burst_window_seconds: int = Field(default=60, gt=0)
     auto_quarantine_enabled: bool = True
     # Demo-only endpoints (tamper simulation, scenario runners) exist only when on.
