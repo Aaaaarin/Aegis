@@ -11,7 +11,7 @@ pip install -r requirements.txt
 run.bat
 ```
 
-Or from the project root: `cd backend && python -m uvicorn main:app --host 127.0.0.1 --port 8000`. Open **http://127.0.0.1:8000**.
+Or from the project root: `cd backend && python -m uvicorn main:app --host 127.0.0.1 --port 8000`. Open **http://127.0.0.1:8000/console**.
 
 One process. No database server, no Redis, no external services, and no CDN: Tailwind, Chart.js and both font families are served from `frontend/vendor/`, so the console looks identical with the wifi unplugged. State lives in `backend/aegis.db` (SQLite, WAL mode).
 

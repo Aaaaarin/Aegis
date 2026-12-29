@@ -30,6 +30,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel
+from starlette.routing import Route
 
 import auth as auth_mod
 import config
@@ -39,6 +40,7 @@ import identity as identity_mod
 import intervention as intervention_mod
 import report as report_mod
 import pricing
+import public_app
 import tasks as task_mod
 from audit import AuditLog
 from auth import (Authenticator, Principal, permissions_for)
@@ -642,7 +644,11 @@ async def decision_detail(seq: int, request: Request):
         rec = S.audit.record(seq)
         if rec is None or rec.agent_id != agent_id:
             raise HTTPException(status_code=404, detail="decision not found")
-        return rec.model_dump(mode="json")
+        hold = S.store.load_hold(seq)
+        status = hold.status.value if hold else "final"
+        return rec.model_dump(mode="json") | {
+            "status": status, "final": status not in ("pending", "escalated"),
+            "allowed": status == "approved" or (hold is None and rec.outcome == Outcome.ALLOW)}
     rec = S.audit.record(seq)
     if rec is None:
         raise HTTPException(status_code=404, detail="decision not found")
@@ -942,7 +948,7 @@ async def issue_agent_key(agent_id: str, body: IssueKeyBody,
 async def agent_registry(principal: Principal = Depends(requires(auth_mod.P_VIEW))):
     """The identity registry: every registered signing key, its fingerprint,
     issuance date, status, delegation edge and the authority scope (policy)
-    behind it. This is the panel Amex ACE names 'Agent Registration' and has
+    behind it. This is an agent registration panel, and it has
     not shipped; here it is the view the enforcement path actually reads."""
     agents = {a.agent_id: a for a in S.store.agents()}
     rows = []
@@ -1785,7 +1791,14 @@ async def websocket_endpoint(ws: WebSocket, token: str = ""):
 _NO_CACHE = {"Cache-Control": "no-cache, must-revalidate"}
 
 
-@app.get("/")
+# The public page and the developer sandbox, served here too so a local run shows
+# everything. Strangers get public_app.py on its own, never this app: this one has
+# operator accounts and state that every visitor would share.
+app.router.routes.append(Route("/", public_app.page))
+app.router.routes.extend(public_app.api_routes)
+
+
+@app.get("/console")
 def index():
     return FileResponse(FRONTEND / "index.html", headers=_NO_CACHE)
 

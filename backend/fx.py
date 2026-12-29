@@ -21,7 +21,12 @@ import asyncio
 import sys
 from typing import Optional
 
-import httpx
+# Only the live feed needs an HTTP client. The enforcement core and the public
+# sandbox run without one, and a missing client is just another failed fetch.
+try:
+    import httpx
+except ImportError:
+    httpx = None
 
 # USD per one unit of the currency. Static demo table; the store overrides it.
 DEFAULT_RATES: dict[str, float] = {
@@ -53,8 +58,18 @@ class MissingRate(Exception):
 
 
 class FXTable:
-    def __init__(self, rates: Optional[dict[str, float]] = None):
+    """`base` is the currency the books are kept in, and the one every cap is
+    written in. It is USD everywhere except in a workspace that says otherwise:
+    an Indian payables team sets its limits in rupees and should read them back
+    in rupees. The `_usd` names downstream mean "in the base currency"."""
+
+    def __init__(self, rates: Optional[dict[str, float]] = None, base: str = "USD"):
+        self.base = base.upper()
         self._rates: dict[str, float] = dict(rates or DEFAULT_RATES)
+        if self.base != "USD" and rates is None:
+            pivot = self._rates[self.base]
+            self._rates = {c: r / pivot for c, r in self._rates.items()}
+            self._rates[self.base] = 1.0
 
     def set_rate(self, currency: str, usd_per_unit: float) -> None:
         if usd_per_unit <= 0:

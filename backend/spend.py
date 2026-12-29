@@ -28,7 +28,11 @@ from __future__ import annotations
 import time
 from collections import defaultdict, deque
 
-from models import Caps, CheckResult, Velocity
+from models import Caps, CheckResult, Velocity, normalize_account
+
+
+# The spend_ledger "day" that holds paid references, which never roll over.
+_REFERENCES = "references"
 
 
 def _day_key(now: float) -> str:
@@ -43,17 +47,24 @@ class SpendTracker:
         self._agent_daily: dict[str, float] = defaultdict(float)
         self._mcc_daily: dict[str, float] = defaultdict(float)
         self._agent_mcc_daily: dict[tuple[str, str], float] = defaultdict(float)
+        self._payee_daily: dict[tuple[str, str], float] = defaultdict(float)
+        # Invoice and order numbers already paid. Kept for good, not per day: a
+        # bill paid in March is still paid in April.
+        self._references: set[str] = set()
         self._fleet_daily: float = 0.0
         self._attempts: dict[str, deque[float]] = defaultdict(deque)
         self._allows: dict[str, deque[float]] = defaultdict(deque)
         if store is not None:
             self._load_day(self._day)
+            self._references = {key for kind, key, amount in store.load_spend(_REFERENCES)
+                                if kind == "reference" and amount > 0}
 
     # -- durability --------------------------------------------------------
     def _load_day(self, day: str) -> None:
         self._agent_daily.clear()
         self._mcc_daily.clear()
         self._agent_mcc_daily.clear()
+        self._payee_daily.clear()
         self._fleet_daily = 0.0
         for scope_type, scope_key, amount in self.store.load_spend(day):
             if scope_type == "agent":
@@ -63,6 +74,9 @@ class SpendTracker:
             elif scope_type == "agent_mcc":
                 agent_id, _, mcc = scope_key.partition("|")
                 self._agent_mcc_daily[(agent_id, mcc)] = amount
+            elif scope_type == "agent_payee":
+                agent_id, _, payee = scope_key.partition("|")
+                self._payee_daily[(agent_id, payee)] = amount
             elif scope_type == "fleet":
                 self._fleet_daily = amount
 
@@ -88,6 +102,7 @@ class SpendTracker:
                 self._agent_daily.clear()
                 self._mcc_daily.clear()
                 self._agent_mcc_daily.clear()
+                self._payee_daily.clear()
                 self._fleet_daily = 0.0
 
     @staticmethod
@@ -105,7 +120,7 @@ class SpendTracker:
 
     # -- checks (read-only) ------------------------------------------------
     def check(self, agent_id: str, amount_usd: float, mcc: str | None,
-              caps: Caps, velocity: Velocity | None, now: float
+              caps: Caps, velocity: Velocity | None, now: float, unit: str = "USD"
               ) -> tuple[bool, str, list[CheckResult]]:
         self._roll(now)
         checks: list[CheckResult] = []
@@ -113,8 +128,8 @@ class SpendTracker:
         if caps.per_txn is not None:
             ok = amount_usd <= caps.per_txn
             checks.append(CheckResult(name="cap_per_txn", passed=ok,
-                detail=f"{amount_usd:,.2f} USD <= per-txn {caps.per_txn:,.2f}" if ok
-                else f"{amount_usd:,.2f} USD exceeds per-txn cap {caps.per_txn:,.2f}"))
+                detail=f"{amount_usd:,.2f} {unit} <= per-txn {caps.per_txn:,.2f}" if ok
+                else f"{amount_usd:,.2f} {unit} exceeds per-txn cap {caps.per_txn:,.2f}"))
             if not ok:
                 return False, f"Per-transaction cap exceeded ({amount_usd:,.2f} > {caps.per_txn:,.2f})", checks
 
@@ -159,13 +174,48 @@ class SpendTracker:
 
         return True, "Within all spend caps", checks
 
+    # -- per payee ---------------------------------------------------------
+    @staticmethod
+    def _reference_key(agent_id: str, payee: str | None, reference: str) -> str:
+        return f"{agent_id}|{payee or ''}|{normalize_account(reference)}"
+
+    def payee_spent(self, agent_id: str, payee: str | None, now: float) -> float:
+        self._roll(now)
+        return self._payee_daily.get((agent_id, payee or ""), 0.0)
+
+    def check_payee(self, agent_id: str, payee: str | None, amount_usd: float,
+                    limit: float | None, reference: str, unique_reference: bool,
+                    now: float, unit: str = "USD") -> tuple[bool, str, list[CheckResult]]:
+        """What one payee may receive in a day, and one payment per invoice."""
+        checks: list[CheckResult] = []
+        if unique_reference:
+            has_ref = bool(normalize_account(reference))
+            paid = has_ref and self._reference_key(agent_id, payee, reference) in self._references
+            detail = ("no invoice or order number given" if not has_ref
+                      else f"'{reference}' was already paid to '{payee}'" if paid
+                      else f"'{reference}' has not been paid before")
+            checks.append(CheckResult(name="duplicate_reference",
+                                      passed=has_ref and not paid, detail=detail))
+            if not has_ref or paid:
+                return False, detail[0].upper() + detail[1:], checks
+        if limit is not None:
+            projected = self.payee_spent(agent_id, payee, now) + amount_usd
+            ok = projected <= limit
+            checks.append(CheckResult(name="payee_limit", passed=ok, detail=(
+                f"'{payee}' total today {projected:,.2f} {unit} <= {limit:,.2f}" if ok
+                else f"'{payee}' would receive {projected:,.2f} {unit} today, limit {limit:,.2f}")))
+            if not ok:
+                return False, f"Payee limit exceeded for '{payee}' ({projected:,.2f} > {limit:,.2f})", checks
+        return True, "Within payee limits", checks
+
     # -- commit ------------------------------------------------------------
     def record_attempt(self, agent_id: str, now: float) -> None:
         """Every decision costs velocity budget, allowed or not. Denied probes are
         no longer free reconnaissance."""
         self._attempts[agent_id].append(now)
 
-    def reserve(self, agent_id: str, amount_usd: float, mcc: str | None, now: float) -> None:
+    def reserve(self, agent_id: str, amount_usd: float, mcc: str | None, now: float,
+                payee: str | None = None, reference: str = "") -> None:
         self._roll(now)
         self._agent_daily[agent_id] += amount_usd
         self._fleet_daily += amount_usd
@@ -175,9 +225,41 @@ class SpendTracker:
             self._agent_mcc_daily[(agent_id, mcc)] += amount_usd
             entries.append(("mcc", mcc, amount_usd))
             entries.append(("agent_mcc", f"{agent_id}|{mcc}", amount_usd))
+        if payee and amount_usd:
+            self._payee_daily[(agent_id, payee)] += amount_usd
+            entries.append(("agent_payee", f"{agent_id}|{payee}", amount_usd))
         self._allows[agent_id].append(now)
         if self.store is not None:
             self.store.add_spend(self._day, entries)
+        if normalize_account(reference):
+            key = self._reference_key(agent_id, payee, reference)
+            self._references.add(key)
+            if self.store is not None:
+                self.store.add_spend(_REFERENCES, [("reference", key, 1.0)])
+
+    def release(self, agent_id: str, amount_usd: float, mcc: str | None, now: float,
+                payee: str | None = None, reference: str = "") -> None:
+        """Undo `reserve` for a payment the rail definitely refused. Never call it
+        when the rail's answer is unknown: money that may have moved stays
+        counted, and its invoice stays spent."""
+        self._roll(now)
+        self._agent_daily[agent_id] -= amount_usd
+        self._fleet_daily -= amount_usd
+        entries = [("agent", agent_id, -amount_usd), ("fleet", "fleet", -amount_usd)]
+        if mcc:
+            self._mcc_daily[mcc] -= amount_usd
+            self._agent_mcc_daily[(agent_id, mcc)] -= amount_usd
+            entries += [("mcc", mcc, -amount_usd), ("agent_mcc", f"{agent_id}|{mcc}", -amount_usd)]
+        if payee and amount_usd:
+            self._payee_daily[(agent_id, payee)] -= amount_usd
+            entries.append(("agent_payee", f"{agent_id}|{payee}", -amount_usd))
+        if self.store is not None:
+            self.store.add_spend(self._day, entries)
+        if normalize_account(reference):
+            key = self._reference_key(agent_id, payee, reference)
+            self._references.discard(key)
+            if self.store is not None:
+                self.store.add_spend(_REFERENCES, [("reference", key, -1.0)])
 
     def set_fleet_cap(self, cap: float) -> None:
         self.fleet_daily_cap = cap

@@ -121,7 +121,7 @@ async def _fleet(gateway, broadcast) -> dict:
                 "fleet")
     for kw in (
         dict(agent_id="billpay-agent", action="payment.send", amount=2_340,
-             counterparty="Amex Card Services", mcc="card_statement"),
+             counterparty="Card Services", mcc="card_statement"),
         dict(agent_id="billpay-agent", action="payment.send", amount=1_200,
              counterparty="ConEd", mcc="utilities"),
         dict(agent_id="billpay-agent", action="payment.send", amount=890,

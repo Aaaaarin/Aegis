@@ -1,25 +1,74 @@
-# Aegis — Governance Control Plane for Financial Agent Fleets
+# Aegis
 
-**Amex Hackathon 2026 · Challenge: "Governance Layer for Financial Agents"**
+**The check between AI agents and your money.**
 
-Aegis is the safety infrastructure that lets a bank run fleets of autonomous AI
-agents without creating systemic risk. Every agent action is routed through a
-**Policy Enforcement Point** that decides — in sub-millisecond time — whether the
-action is permitted, within budget, and low-risk, then records the decision in a
-**tamper-evident** log. One button halts the entire fleet instantly.
+An AI agent that can pay bills will believe a fake invoice sooner or later. Aegis
+sits between the agent and the payment: the agent asks, Aegis checks, and only
+Aegis holds the payment key. A refused payment never reaches the bank.
 
-> Most agent-safety demos *log and alert* after the fact. Aegis **enforces**:
-> the bad action never happens.
+First built at CodeStreet, American Express's 2026 hackathon.
 
-📄 Full docs: [architecture](docs/ARCHITECTURE.md) ·
-[NIST AI RMF mapping](docs/NIST-mapping.md)
+## See it in a minute
 
-📦 This archive is the runnable prototype: the server, the two screens, the
-agent workers, and the documents you need to run and assess them. The design
-system, the user guide, the presentation storyboard, the deployment manifests
-and the 245-test suite live in the project repository, not here.
+```bash
+python -m venv .venv
+.venv/bin/pip install -r requirements-demo.txt        # Windows: .venv\Scripts\pip
+.venv/bin/python -m uvicorn public_app:app --app-dir backend --port 8000
+```
+
+Open http://127.0.0.1:8000 and run the attack. That is one folder of about 45 MB
+with nothing installed globally. Delete `.venv` to remove it.
+
+Each visitor gets a private sandbox with three ready-made policies (vendor bills,
+refunds, payroll), 13 cases to run, an approval queue, a stop button and a signed
+log. The agent on the page is scripted to believe everything it reads, on purpose:
+the checks have to hold when the model has been fooled.
+
+## Put it in front of your agent
+
+```python
+from aegis_guard import Aegis        # one file, no dependencies: sdk/aegis_guard.py
+
+aegis = Aegis("https://your-aegis", key="...")
+answer = aegis.request("payment.initiate", payee="Tamarind Hosting",
+                       amount=20000, reference="TH-3001")
+print(answer.outcome, answer.message, answer.payment)
+```
+
+`@aegis.guard("refund.issue")` wraps a function of your own so it runs only on a
+yes. `sdk/aegis_mcp.py` does the same for any agent that speaks MCP. If Aegis can't
+be reached, the answer is no.
+
+## What it checks before money moves
+
+| Check | What it stops |
+|---|---|
+| Verified payees, each with one account on file | "Our bank details changed", unknown vendors, look-alike names |
+| One payment per invoice, order or payslip | The same bill sent twice |
+| A person decides above a line that counts the whole day | Splitting a payment to stay under the approval limit |
+| Per payment, per payee, per agent and fleet limits | A runaway or an extra zero |
+| Stop button, and an automatic pause after repeated refusals | An agent that keeps trying |
+| Signed receipts over a hash-chained log | Someone with the database rewriting history |
+
+## What's real and what isn't
+
+- **Real:** every check above, approvals, the stop button, the signed log, the client files.
+- **Pretend by default:** the bank. With RazorpayX **test** keys, allowed payments are
+  created in Razorpay's test mode and refused ones never reach it. Live keys are refused.
+- **Not done:** a language model being fooled live on the page, a live-money rail,
+  company sign-in for operators, and running more than one gateway process.
+
+Going online: [docs/GOING-ONLINE.md](docs/GOING-ONLINE.md). More:
+[architecture](docs/ARCHITECTURE.md), [NIST AI RMF mapping](docs/NIST-mapping.md).
 
 ---
+
+# The full console
+
+Everything below describes the operator console and the credit-card fleet it was
+first built for. Run it with `requirements.txt` and `python -m uvicorn main:app`
+from `backend/`; the console is at `/console`. Its demo accounts have published
+passwords, so keep it off the public internet.
 
 ## Why this matters
 
@@ -47,7 +96,7 @@ agents depend on each other. Six agents carry a prospect to an active card:
 `payroll-agent` runs the corporate-card track alongside them.
 
 **Two screens, one system.** `/journey` is the customer's window: a prospect
-applies, and every step is a real action through the real gateway. `/` is the
+applies, and every step is a real action through the real gateway. `/console` is the
 operator console watching it happen. A HOLD pauses the applicant on a review
 screen, and an operator clicking Approve on the console resumes them a second
 later. That link is what makes this a control plane rather than a dashboard.
@@ -177,7 +226,7 @@ pip install -r requirements.txt
 run.bat                       # Windows  (or: cd backend && python -m uvicorn main:app --port 8000)
 ```
 
-Open **http://127.0.0.1:8000** and sign in. Six demo personas ship with the
+Open **http://127.0.0.1:8000/console** and sign in. Six demo personas ship with the
 fleet; start as `ops` / `ops123` (fleet operator). The rest are `risk` /
 `risk123` (risk and controls), `approver` / `approve123` (finance approver),
 `owner` / `owner123` (agent platform), `auditor` / `audit123` (internal audit)
@@ -254,10 +303,10 @@ that were stubs in the hackathon build are now the production piece:
 | Agents | **Done.** Real worker processes over token-authenticated HTTP, reasoning with Claude when a key is present, cost measured from real token usage. |
 | Agent identity lifecycle | **Done.** Register, rotate and deactivate endpoints; tokens issued once and never stored in cleartext. |
 | FX | **Done.** Live rate feed with a persisted last-known-good fallback, still fail-closed on an unknown currency (`AEGIS_FX_LIVE`). |
-| Settlement | **Done to the seam.** The `RailAdapter` result now gates the ledger post and is idempotent on the audit sequence; a real rail implements the same interface. |
+| Settlement | **Done for test mode.** `backend/rails.py` creates RazorpayX test payouts. The `RailAdapter` result now gates the ledger post and is idempotent on the audit sequence; a real rail implements the same interface. |
 | In-process declarative PDP | Roadmap: **OPA / Cedar** behind the same `evaluate()`. |
 | Spend counters | Roadmap: **Redis** atomic counters behind the same `SpendTracker` (today written through to the store). |
-| Hash chain + local checkpoints | Roadmap: **signed** checkpoints anchored externally. |
+| Hash chain + signed receipts | **Done in the sandbox**, where every record's receipt is signed with a key the database never holds. Roadmap: the same for the console, with receipts anchored externally. |
 | Agent identity | **Done.** Per-agent Ed25519 keys and RFC 9421-style signed requests (`keyid` + signature over method, path and body, with freshness and replay bounds), a registry with delegation edges, and revoke-by-key. Bearer tokens remain as the compatible parallel path. Roadmap: mTLS / SPIFFE for transport-layer identity. |
 | Demo operator credentials | Roadmap: the bank's IdP (SSO/OIDC) behind the same role matrix. |
 | Single gateway worker | Roadmap: gateway fleet behind a load balancer. |

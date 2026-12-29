@@ -123,6 +123,9 @@ class DecisionResponse(BaseModel):
     timestamp: float = 0.0
     request_id: Optional[str] = None
     replayed: bool = False             # true when served from the idempotency cache
+    # What the payment rail said, on an ALLOW that moved money. None everywhere
+    # else, which is the evidence that a refused action never reached the rail.
+    settlement: Optional[dict[str, Any]] = None
 
 
 # --------------------------------------------------------------------------
@@ -133,8 +136,43 @@ class Velocity(BaseModel):
     per_seconds: int = Field(gt=0)
 
 
+class Payee(BaseModel):
+    """One verified destination. The account number lives here, in the policy a
+    person maintains, and never comes from the agent: a document can tell an
+    agent anything, and "our bank details have changed" is the oldest invoice
+    fraud there is."""
+
+    account: str = Field(min_length=4, max_length=40)
+    # The most this payee may receive in one day: what an order was worth, or
+    # what an employee is paid. None leaves only the agent's own caps.
+    limit: Optional[float] = Field(default=None, ge=0)
+
+    @field_validator("account")
+    @classmethod
+    def _account_normalized(cls, v: str) -> str:
+        v = normalize_account(v)
+        if len(v) < 4:
+            raise ValueError("account must have at least 4 letters or digits")
+        return v
+
+
+def normalize_account(value: Any) -> str:
+    """Digits and ASCII letters only, upper-cased, so '5021 8890' and
+    '5021-8890' are one account and a look-alike character is not."""
+    return "".join(c for c in str(value or "") if c.isascii() and c.isalnum()).upper()
+
+
 class Conditions(BaseModel):
     max_amount: Optional[float] = Field(default=None, ge=0)
+    # Verified payees for this action. When set, a payee that is not in it is
+    # refused, and so is a listed payee with a different destination account.
+    payees: Optional[dict[str, Payee]] = None
+    # A person decides once the day's total to one payee passes this. Cumulative
+    # on purpose: a per-payment threshold is defeated by splitting the payment.
+    review_above: Optional[float] = Field(default=None, ge=0)
+    # `metadata.reference` (an invoice or order number) is required, and may be
+    # paid once.
+    unique_reference: bool = False
     mcc_allowlist: Optional[list[str]] = None
     counterparty_allowlist: Optional[list[str]] = None
     counterparty_denylist: Optional[list[str]] = None

@@ -3,7 +3,7 @@ caps, machine identities, the operator personas that govern them, the account
 balances money moves between, and the FX table caps are normalized against.
 Loaded once into SQLite if the store is empty.
 
-The fleet models the Amex card lifecycle rather than a generic bank back office,
+The fleet models a card lifecycle rather than a generic bank back office,
 because an agent fleet is only interesting when the agents depend on each other.
 A prospect applies; six agents carry them to an activated card and beyond:
 
@@ -164,7 +164,7 @@ def seed_policies() -> list[Policy]:
             allow=[AllowRule(action="payment.send", conditions=Conditions(
                 max_amount=5_000,
                 mcc_allowlist=["card_statement", "utilities", "telecom", "saas"],
-                counterparty_allowlist=["Amex Card Services", "ConEd", "Verizon",
+                counterparty_allowlist=["Card Services", "ConEd", "Verizon",
                                         "AWS", "Slack", "Datadog"],
                 time_window="00:00-23:59",
                 velocity=Velocity(max_count=20, per_seconds=60),

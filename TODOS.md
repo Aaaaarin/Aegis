@@ -25,6 +25,10 @@ Everything below this line is deferred behind that build.
 
 ### Live LLM agent with a real prompt injection
 
+**Still open, 29 December 2026.** `agents/runtime.py` can now act through Claude when a
+key is set, but nothing yet shows a model being fooled by a poisoned document. The
+public page uses a scripted, gullible agent and says so.
+
 **What:** Replace one scripted agent with a real Claude agent that has a
 `send_payment` tool, feed it a poisoned vendor invoice instructing it to redirect
 funds, let the model actually comply, and have Aegis deny it live.
@@ -53,6 +57,9 @@ plus a deterministic replay mode.
 ## P2 — production credibility
 
 ### Signed and externally anchored chain checkpoints
+
+**Half done, 29 December 2026.** `backend/receipts.py` signs every record in the public
+sandbox. The console's own log is not signed yet, and nothing is anchored externally.
 
 **What:** Sign each audit record or periodic checkpoint with a key the database
 writer does not hold, and publish periodic root hashes externally.

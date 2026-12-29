@@ -1,5 +1,12 @@
 # Design System: Aegis
 
+> **29 December 2026: the American Express look is retired.** The accent is stamp-ink
+> violet (`#6a57d0` on dark, `#4a35a8` on light) everywhere the text below says Amex
+> blue. The public page (`frontend/demo.*`) has its own world, the payments desk:
+> security-print paper on `#eef2ee`, one slip per payment, and a rubber stamp as the
+> only thing that moves. Red is money lost, violet is refused by Aegis, green is
+> rightly paid, amber is waiting for a person.
+
 ## Product Context
 - **What this is:** Governance control plane for fleets of financial AI agents. Live operator console: KPIs, agent fleet, decision feed, HITL approvals, audit log, policy config.
 - **Who it's for:** Bank risk/ops executives watching a live demo, and hackathon judges. Exec demos always run on this web console, never the CLI.

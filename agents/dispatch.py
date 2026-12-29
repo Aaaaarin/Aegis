@@ -12,7 +12,7 @@ web console or a pager integration would use, so if this works, they work.
     python agents/dispatch.py watch
     python agents/dispatch.py resolve itk-1a2b3c4d APPROVE --notes "verified with risk"
     python agents/dispatch.py resolve itk-1a2b3c4d CORRECT_AND_RETRY \\
-        --hint "The payee is Amex Card Services, not the applicant."
+        --hint "The payee is Card Services, not the applicant."
     python agents/dispatch.py resolve itk-1a2b3c4d OVERRIDE --amount 5000 \\
         --notes "released at the amount the invoice actually supports"
 

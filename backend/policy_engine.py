@@ -16,7 +16,8 @@ import time
 from typing import Optional
 
 import downstream
-from models import (ActionRequest, AllowRule, CheckResult, Conditions, Policy)
+from models import (ActionRequest, AllowRule, CheckResult, Conditions, Policy,
+                    normalize_account)
 
 # Separation-of-duties: actions that must not be held by the same agent.
 # If an agent is granted one side and attempts the other, deny. The pairs are
@@ -119,16 +120,43 @@ def _within_window(window: str, now: float) -> bool:
     return start <= cur <= end if start <= end else (cur >= start or cur <= end)
 
 
+def _check_payee(cond: Conditions, req: ActionRequest) -> list[CheckResult]:
+    """Is this someone we pay, and is it their account. A mismatch is a denial
+    rather than a hold: changing a payee's bank details is a policy edit a person
+    makes after calling the payee, never a side effect of one payment."""
+    payee = cond.payees.get(req.counterparty or "")
+    if payee is None:
+        return [CheckResult(name="payee_known", passed=False,
+                            detail=f"'{req.counterparty or 'no payee'}' is not a verified payee")]
+    checks = [CheckResult(name="payee_known", passed=True,
+                          detail=f"'{req.counterparty}' is a verified payee")]
+    asked = req.metadata.get("destination") if isinstance(req.metadata, dict) else None
+    if asked in (None, ""):
+        checks.append(CheckResult(name="payee_account", passed=True,
+                                  detail=f"using the account on file, ending {payee.account[-4:]}"))
+    else:
+        ok = normalize_account(asked) == payee.account
+        checks.append(CheckResult(
+            name="payee_account", passed=ok,
+            detail=f"account ending {payee.account[-4:]} matches the one on file" if ok
+            else (f"agent asked for an account ending {normalize_account(asked)[-4:] or '?'}, "
+                  f"the one on file for '{req.counterparty}' ends {payee.account[-4:]}")))
+    return checks
+
+
 def _check_conditions(cond: Conditions, req: ActionRequest, amount_usd: float,
-                      now: float) -> list[CheckResult]:
+                      now: float, unit: str = "USD") -> list[CheckResult]:
     checks: list[CheckResult] = []
+
+    if cond.payees is not None:
+        checks.extend(_check_payee(cond, req))
 
     if cond.max_amount is not None:
         ok = amount_usd <= cond.max_amount
         checks.append(CheckResult(
             name="max_amount", passed=ok,
-            detail=f"{amount_usd:,.2f} USD <= {cond.max_amount:,.2f}" if ok
-            else f"{amount_usd:,.2f} USD exceeds per-action max {cond.max_amount:,.2f}"))
+            detail=f"{amount_usd:,.2f} {unit} <= {cond.max_amount:,.2f}" if ok
+            else f"{amount_usd:,.2f} {unit} exceeds per-action max {cond.max_amount:,.2f}"))
 
     if cond.mcc_allowlist is not None:
         ok = req.mcc in cond.mcc_allowlist
@@ -166,7 +194,8 @@ def find_rule(policy: Policy, action: str) -> Optional[AllowRule]:
 
 
 def evaluate(policy: Policy, req: ActionRequest, now: Optional[float] = None,
-             amount_usd: Optional[float] = None) -> tuple[bool, str, list[CheckResult]]:
+             amount_usd: Optional[float] = None, unit: str = "USD"
+             ) -> tuple[bool, str, list[CheckResult]]:
     """Return (allowed, reason, checks). Velocity and spend caps are enforced
     separately in the spend tracker (they need historical state).
 
@@ -202,7 +231,7 @@ def evaluate(policy: Policy, req: ActionRequest, now: Optional[float] = None,
 
     checks.append(CheckResult(name="grant", passed=True,
                               detail=f"allow rule matched for '{req.action}'"))
-    cond_checks = _check_conditions(rule.conditions, req, amount_usd, now)
+    cond_checks = _check_conditions(rule.conditions, req, amount_usd, now, unit)
     checks.extend(cond_checks)
 
     failed = [c for c in cond_checks if not c.passed]

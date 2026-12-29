@@ -27,6 +27,12 @@ Variables:
     AEGIS_FX_REFRESH_SECONDS
                         Live refresh interval in seconds (default 3600). Only
                         read when AEGIS_FX_LIVE is on.
+    AEGIS_PRODUCT_NAME  The name shown on the public page (default Aegis).
+    AEGIS_CONTACT_URL   https:// or mailto: target of "Talk to us". Empty hides it.
+    AEGIS_TRUST_PROXY   1 reads the visitor's address from X-Forwarded-For.
+    RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, RAZORPAYX_ACCOUNT_NUMBER
+                        RazorpayX test mode for the public sandbox. Test keys
+                        only; without them payments go to a pretend bank.
     ANTHROPIC_API_KEY   Read by the agent runtime, never by the server.
 """
 from __future__ import annotations
@@ -81,6 +87,25 @@ def is_postgres_url(url: str) -> bool:
 
 def demo_mode() -> bool:
     return os.environ.get("AEGIS_DEMO_MODE", "").strip().lower() in _TRUTHY
+
+
+def product_name() -> str:
+    """The name on the public page, the SDK snippets and the page title. One
+    value, so the product can be renamed without touching a screen."""
+    return os.environ.get("AEGIS_PRODUCT_NAME", "").strip() or "Aegis"
+
+
+def contact_url() -> str:
+    """Where "Talk to us" goes: a LinkedIn profile, a booking page or a mailto.
+    Empty hides the button, because a dead contact link is worse than none."""
+    url = os.environ.get("AEGIS_CONTACT_URL", "").strip()
+    return url if url.startswith(("https://", "mailto:")) else ""
+
+
+def trust_proxy() -> bool:
+    """Whether the last X-Forwarded-For hop is ours to believe. On for hosts that
+    sit behind one proxy (Render, Railway, Fly), off when reached directly."""
+    return os.environ.get("AEGIS_TRUST_PROXY", "0").strip().lower() in _TRUTHY
 
 
 def base_url() -> str:

@@ -23,8 +23,8 @@
   <script src="/vendor/chart.umd.min.js"></script>
   <link href="/vendor/fonts/fonts.css" rel="stylesheet">
   <style>
-    /* American Express palette. The accent is Amex Bright Blue #006FCF, and the
-       neutral ramp is hue-anchored to Amex Deep Blue #00175A rather than to a
+    /* The accent is stamp-ink violet, shared with the public page, and the
+       neutral ramp is hue-anchored to a deep blue rather than to a
        warm gray, so the surfaces read as the same family as the accent instead
        of as a gray console someone painted one blue button onto. Saturation
        stays low: this is still an industrial control room, and the brand is the
@@ -33,7 +33,7 @@
       color-scheme: dark;
       --bg:#070c17; --card:#0e1523; --card-2:#141d2e; --line:#1f2a3f;
       --ink:#e6eaf2; --ink-2:#97a3b6; --ink-3:#76849b;
-      --accent:#006FCF; --accent-hover:#2A8FEB; --accent-ink:#ffffff;
+      --accent:#6a57d0; --accent-hover:#8272de; --accent-ink:#ffffff;
       --ok:#22c55e; --deny:#ef4444; --hold:#f59e0b;
       --track:#233047; --scroll-thumb:#2f3e57;
       --badge-allow-bg:#052e1b; --badge-allow-fg:#4ade80;
@@ -43,7 +43,7 @@
       --error-bg:#3b0a0a; --error-fg:#f87171; --incident-line:#5b1a1a;
       --chart-grid:#1a2334; --chart-tick:#76849b; --chart-tick-x:#97a3b6; --chart-legend:#97a3b6;
     }
-    /* Light theme: same Amex-blue system, inverted. Kept as CSS custom
+    /* Light theme: the same system, inverted. Kept as CSS custom
        properties so nothing downstream needs to know which theme is active —
        it just reads the variable. The accent darkens on hover here rather than
        lightening, because it sits on white. */
@@ -51,7 +51,7 @@
       color-scheme: light;
       --bg:#f2f5f9; --card:#ffffff; --card-2:#e8edf4; --line:#dae1ea;
       --ink:#0f1724; --ink-2:#48566b; --ink-3:#616f85;
-      --accent:#006FCF; --accent-hover:#005AA8; --accent-ink:#ffffff;
+      --accent:#4a35a8; --accent-hover:#382783; --accent-ink:#ffffff;
       --ok:#16a34a; --deny:#dc2626; --hold:#b45309;
       --track:#dae1ea; --scroll-thumb:#c0cad8;
       --badge-allow-bg:#dcfce7; --badge-allow-fg:#15803d;
@@ -66,7 +66,7 @@
        rules declared here win by DOM order; !important makes that certain
        regardless of when Tailwind re-scans for new classes.
        These are the slate scale, not zinc: zinc is a warm neutral and it went
-       muddy the moment the base moved to Amex blue. */
+       muddy the moment the base moved to blue. */
     :root[data-theme="light"] .text-slate-300 { color:#1e293b !important; }
     :root[data-theme="light"] .text-slate-400 { color:#334155 !important; }
     :root[data-theme="light"] .text-slate-500 { color:#475569 !important; }
@@ -84,7 +84,7 @@
     :root[data-theme="light"] .border-red-900\/60 { border-color:#fecaca !important; }
     html { font-size:17px; }
     body { background:var(--bg); color:var(--ink); font-family:"Instrument Sans",ui-sans-serif,system-ui,sans-serif; }
-    /* Brand rule: a 3px Amex-blue edge across the top of the console. It is the
+    /* Brand rule: a 3px accent edge across the top of the console. It is the
        one piece of accent that is not attached to a control, and it earns the
        exception by sitting outside the data entirely, where it can never be
        mistaken for an outcome. */
@@ -628,7 +628,7 @@
             <input id="cfgBurst" type="number" class="field mt-2 w-full px-3.5 py-2.5 mono text-sm" />
           </label>
           <label class="text-sm font-medium flex items-center gap-2.5">
-            <input id="cfgHitl" type="checkbox" class="w-4 h-4 accent-[#006FCF]" /> Human-in-the-loop
+            <input id="cfgHitl" type="checkbox" class="w-4 h-4 accent-[#6a57d0]" /> Human-in-the-loop
           </label>
           <button id="cfgSave" class="btn btn-accent px-5 py-2.5 text-sm">Apply live</button>
         </div>
@@ -680,7 +680,7 @@
             </select>
           </label>
           <label class="text-sm font-medium flex items-center gap-2.5">
-            <input id="prefLanding" type="checkbox" class="w-4 h-4 accent-[#006FCF]" />
+            <input id="prefLanding" type="checkbox" class="w-4 h-4 accent-[#6a57d0]" />
             Reopen on the last section I was viewing
           </label>
         </div>

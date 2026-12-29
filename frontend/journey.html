@@ -15,13 +15,13 @@
        register: on a projector the contrast is also what tells the audience
        which screen they are looking at. This screen does not follow the OS
        theme, because a consumer product does not change identity on a laptop
-       setting. The palette is the American Express one, matched to the
+       setting. The accent is the product violet, matched to the
        console's light theme, so the two screens are visibly one product. */
     :root {
       color-scheme: light;
       --bg:#f2f5f9; --card:#ffffff; --card-2:#e8edf4; --line:#dae1ea;
       --ink:#0f1724; --ink-2:#48566b; --ink-3:#616f85;
-      --accent:#006FCF; --accent-hover:#005AA8;
+      --accent:#4a35a8; --accent-hover:#382783;
       --ok:#16a34a; --deny:#dc2626; --hold:#b45309;
     }
     html { font-size:17px; }
@@ -54,12 +54,12 @@
     .pending .dot { background:var(--line); }
     .pending .step-label { color:var(--ink-3); }
 
-    /* The issued card. Amex Bright Blue into Amex Deep Blue: this is the one
+    /* The issued card, in the accent violet: this is the one
        object on either screen the customer would recognise from their wallet,
        so it is the one place the brand is rendered literally rather than as a
        hue. */
     .credit-card {
-      background:linear-gradient(135deg,#006FCF 0%,#00175A 100%);
+      background:linear-gradient(135deg,#5b45bd 0%,#231a5c 100%);
       border-radius:14px; color:#fff;
     }
     @keyframes rise { from { opacity:0; transform:translateY(6px); } to { opacity:1; transform:none; } }
@@ -76,7 +76,7 @@
         <div class="font-semibold tracking-tight">Card Services</div>
         <div class="text-xs" style="color:var(--ink-3)">Every step below is checked before it happens</div>
       </div>
-      <a href="/" target="_blank" rel="noopener"
+      <a href="/console" target="_blank" rel="noopener"
          class="ml-auto text-xs underline" style="color:var(--ink-3)">Operator console</a>
     </div>
   </header>
@@ -191,7 +191,7 @@
         <div class="card p-6 mt-6">
           <label class="flex items-start gap-3 cursor-pointer">
             <input id="fConsent" type="checkbox"
-                   class="w-4 h-4 mt-0.5 shrink-0 accent-[#006FCF]" />
+                   class="w-4 h-4 mt-0.5 shrink-0 accent-[#6a57d0]" />
             <span class="text-sm leading-relaxed" style="color:var(--ink-2)">
               I confirm the information above is accurate, I authorize a review of
               my credit file, and I agree to the Cardmember Agreement and the

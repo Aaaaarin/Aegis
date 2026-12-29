@@ -9,6 +9,29 @@
 # (issue one with POST /admin/agents/{id}/rotate as an agent_owner) and, to make
 # them reason with Claude, ANTHROPIC_API_KEY.
 services:
+  # The page to link from a post. Nothing to log in to, nothing shared, no
+  # database. Keep it on a plan that doesn't sleep, or the first visitor waits.
+  - type: web
+    name: aegis-demo
+    runtime: docker
+    dockerfilePath: ./Dockerfile.demo
+    healthCheckPath: /healthz
+    plan: starter
+    numInstances: 1                  # sandboxes live in the process
+    envVars:
+      - key: AEGIS_TRUST_PROXY
+        value: "1"
+      - key: AEGIS_CONTACT_URL       # your LinkedIn profile, for "Talk to us"
+        sync: false
+      - key: RAZORPAY_KEY_ID         # optional, rzp_test_... only
+        sync: false
+      - key: RAZORPAY_KEY_SECRET
+        sync: false
+      - key: RAZORPAYX_ACCOUNT_NUMBER
+        sync: false
+
+  # The full operator console, for private use. Its six accounts have published
+  # passwords, so never link it publicly until operators sign in another way.
   - type: web
     name: aegis
     runtime: docker

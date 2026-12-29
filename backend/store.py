@@ -85,6 +85,10 @@ class _Sqlite:
         conn = sqlite3.connect(self._dsn, check_same_thread=False, timeout=10.0,
                                uri=self._memory)
         conn.row_factory = sqlite3.Row
+        if self._memory:
+            # Forty small tables and indexes at the default 4 KB a page is most of
+            # what an in-memory store weighs, and the public demo holds hundreds.
+            conn.execute("PRAGMA page_size=512")
         # WAL + NORMAL sync: durable audit writes without a full fsync per
         # commit, which keeps per-action enforcement overhead low.
         if not self._memory:

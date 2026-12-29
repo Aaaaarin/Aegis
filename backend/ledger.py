@@ -56,6 +56,9 @@ class RailAdapter:
     connector implements the same interface, async and genuinely fallible."""
 
     name = "mock-core-bank"
+    # A rail that needs more than the double entry (who is paid, on which
+    # account, against which invoice) sets this and takes them as keywords.
+    wants_details = False
 
     def __init__(self) -> None:
         self._settled: dict[str, dict] = {}
@@ -90,13 +93,19 @@ class Ledger:
     def source_for(self, agent_id: str) -> str:
         return AGENT_SOURCE_ACCOUNT.get(agent_id, DEFAULT_SOURCE)
 
-    def post_payment(self, *, audit_seq: int, agent_id: str, counterparty: Optional[str],
-                     amount_usd: float, memo: str = "", now: Optional[float] = None
-                     ) -> Optional[LedgerEntry]:
-        """Record the movement authorized by `audit_seq`. Zero-value actions
-        (liveness pings, payee creation) post nothing."""
+    def post_payment(self, **kw) -> Optional[LedgerEntry]:
+        """The ledger half of `pay`, for callers that only care what was booked."""
+        return self.pay(**kw)[0]
+
+    def pay(self, *, audit_seq: int, agent_id: str, counterparty: Optional[str],
+            amount_usd: float, memo: str = "", now: Optional[float] = None,
+            details: Optional[dict] = None
+            ) -> tuple[Optional[LedgerEntry], Optional[dict]]:
+        """Settle and record the movement authorized by `audit_seq`, returning the
+        entry and what the rail said. Zero-value actions (liveness pings, payee
+        creation) post nothing."""
         if amount_usd <= 0:
-            return None
+            return None, None
         now = now or time.time()
         debit = self.source_for(agent_id)
         self.ensure_account(debit, debit.replace("-", " ").title(), kind="internal")
@@ -112,16 +121,17 @@ class Ledger:
         # decision was already ALLOWed and recorded, but the money is not shown as
         # settled when it is not, which is the whole point of a ledger.
         settlement = self.rail.settle(reference=f"aegis-{audit_seq}", debit=debit,
-                                      credit=credit, amount_usd=amount_usd)
+                                      credit=credit, amount_usd=amount_usd,
+                                      **((details or {}) if self.rail.wants_details else {}))
         if not settlement.get("ok"):
             print(f"[aegis][RAIL-DECLINED] seq={audit_seq} agent={agent_id} "
                   f"amount_usd={amount_usd} rail={self.rail.name}: no ledger entry booked",
                   file=sys.stderr, flush=True)
-            return None
+            return None, settlement
         entry = LedgerEntry(at=now, audit_seq=audit_seq, debit_account=debit,
                             credit_account=credit, amount_usd=amount_usd,
                             memo=memo or f"{agent_id} -> {counterparty or '-'}")
-        return self.store.post_ledger_entry(entry)
+        return self.store.post_ledger_entry(entry), settlement
 
     def reverse(self, entry_id: int, audit_seq: int, now: Optional[float] = None
                 ) -> Optional[LedgerEntry]:

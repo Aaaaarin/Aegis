@@ -1045,7 +1045,7 @@ class JourneyEngine:
                     counterparty = journey.applicant
                 elif stage.key == "statement":
                     amount = STATEMENT_AMOUNT
-                    counterparty = "Amex Card Services"
+                    counterparty = "Card Services"
 
                 if not await self._run_stage(journey, stage, amount=amount,
                                              counterparty=counterparty):

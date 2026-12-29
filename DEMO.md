@@ -12,7 +12,7 @@ set AEGIS_DEMO_MODE=1
 run.bat
 ```
 
-1. Left window: `http://127.0.0.1:8000`, signed in as **Finance approver**
+1. Left window: `http://127.0.0.1:8000/console`, signed in as **Finance approver**
    (`approver` / `approve123`).
 2. Right window: `http://127.0.0.1:8000/journey`.
 3. On the console, click **Reset runtime** (needs ops or admin: do the reset

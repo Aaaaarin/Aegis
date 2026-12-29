@@ -45,7 +45,7 @@ DOWNSTREAM_SYSTEMS: dict[str, str] = {
     "network_provisioning": "Authorization network knows the PAN (every swipe declines)",
     "credit_line_loaded": "Credit line posted to the authorization host (declines on funds)",
     "wallet_token": "Digital wallet token provisioned (Apple/Google Pay fails)",
-    "rewards_enrollment": "Membership Rewards profile (points silently not earned)",
+    "rewards_enrollment": "Rewards profile (points silently not earned)",
     "statement_cycle": "Billing cycle assigned (no statement, no autopay)",
     "fraud_profile": "Baseline fraud profile (false declines on normal spend)",
 }

@@ -39,7 +39,7 @@ def _enqueue(main, agent_id, action, **kw):
 def test_worker_claims_and_allows_a_valid_task(worker_env):
     client, main, tokens = worker_env
     task_id = _enqueue(main, "billpay-agent", "payment.send", amount=100,
-                       counterparty="Amex Card Services", mcc="card_statement")
+                       counterparty="Card Services", mcc="card_statement")
     worker = runtime.AgentWorker("billpay-agent", tokens["billpay-agent"], verbose=False)
     ran = worker.drain(client)
     assert ran == 1
@@ -77,7 +77,7 @@ def test_a_worker_cannot_claim_another_agents_task(worker_env):
 def test_worker_records_reasoning_on_the_task(worker_env):
     client, main, tokens = worker_env
     task_id = _enqueue(main, "billpay-agent", "payment.send", amount=50,
-                       counterparty="Amex Card Services", mcc="card_statement")
+                       counterparty="Card Services", mcc="card_statement")
     worker = runtime.AgentWorker("billpay-agent", tokens["billpay-agent"], verbose=False)
     worker.drain(client)
     task = main.S.store.task(task_id)

@@ -1,0 +1,6 @@
+# Everything the public demo needs. The full console needs requirements.txt.
+starlette>=0.40
+uvicorn>=0.27
+pydantic>=2.5
+python-dotenv>=1.0
+cryptography>=42

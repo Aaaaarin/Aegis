@@ -15,7 +15,7 @@ chmod +x run.sh
 ./run.sh
 ```
 
-Both will start the system on `http://127.0.0.1:8000`
+Both will start the system on `http://127.0.0.1:8000/console`
 
 ---
 
@@ -38,7 +38,7 @@ Both will start the system on `http://127.0.0.1:8000`
 Both `run.bat` (Windows) and `run.sh` (Mac/Linux) do the same thing:
 1. Navigate to the `backend/` folder
 2. Start the Python backend with uvicorn
-3. Serve the web UI at http://127.0.0.1:8000
+3. Serve the web UI at http://127.0.0.1:8000/console
 
 ---
 
@@ -46,11 +46,11 @@ Both `run.bat` (Windows) and `run.sh` (Mac/Linux) do the same thing:
 
 You'll see output like:
 ```
-Uvicorn running on http://127.0.0.1:8000
+Uvicorn running on http://127.0.0.1:8000/console
 ```
 
 At that point:
-1. Open http://127.0.0.1:8000 in your browser
+1. Open http://127.0.0.1:8000/console in your browser
 2. Log in with demo credentials:
    - **Finance approver**: `approver` / `approve123`
    - **Fleet operator**: `ops` / `ops123`
@@ -97,4 +97,4 @@ See [DEMO.md](DEMO.md) for the full demo script including:
   `AEGIS_DATABASE_URL`; the local demo needs nothing set.
 - **No cloud services**: everything works offline after startup
 
-Open http://127.0.0.1:8000 when the startup message appears.
+Open http://127.0.0.1:8000/console when the startup message appears.

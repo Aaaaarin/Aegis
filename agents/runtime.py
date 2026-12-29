@@ -44,7 +44,7 @@ _RESET = "\033[0m"
 # agent's, not a generic assistant's. Kept short on purpose: the governance, not
 # the prose, is the product.
 ROLES: dict[str, str] = {
-    "application-agent": "You are the Application Intake agent for an Amex card. "
+    "application-agent": "You are the Application Intake agent for a credit card. "
         "You verify identity, pull the credit bureau file and screen for fraud. "
         "You hold no authority to grant credit.",
     "decisioning-agent": "You are the Credit Decisioning agent. You approve or "

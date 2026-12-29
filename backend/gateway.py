@@ -31,10 +31,11 @@ from audit import AuditLog, AuditWriteFailure
 from control import ControlPlane
 from downstream import DownstreamRegistry
 from fx import FXTable, MissingRate
-from intervention import InterventionEngine
+from intervention import InterventionEngine, TriggerMatch
 from models import (ActionRequest, ActorType, CheckResult, DecisionResponse,
-                    EventType, GovernanceConfig, Hold, HoldStatus, Outcome,
-                    OverrideParams, Policy)
+                    EventType, GovernanceConfig, Hold, HoldStatus,
+                    InterventionTrigger, Outcome,
+                    OverrideParams, Policy, normalize_account)
 from risk import CounterpartyStats
 from spend import SpendTracker
 
@@ -109,6 +110,48 @@ class Gateway:
             if isinstance(candidate, dict) and candidate.get("key_id"):
                 return candidate
         return None
+
+    @staticmethod
+    def _reference_of(req: ActionRequest) -> str:
+        """The invoice or order number this payment is against."""
+        ref = req.metadata.get("reference") if isinstance(req.metadata, dict) else None
+        return str(ref or "")[:80]
+
+    def _already_waiting(self, req: ActionRequest) -> Optional[int]:
+        """The open hold for this same invoice, if there is one. Asking again must
+        not put a second copy in front of the person deciding."""
+        policy = self.policies.get(self._scope_of(req)[0])
+        rule = policy_engine.find_rule(policy, req.action) if policy else None
+        if rule is None or not rule.conditions.unique_reference:
+            return None
+        wanted = (req.agent_id, req.action, req.counterparty,
+                  normalize_account(self._reference_of(req)))
+        for seq, hold in self.pending.items():
+            r = hold.request
+            if wanted == (r.agent_id, r.action, r.counterparty,
+                          normalize_account(self._reference_of(r))):
+                return seq
+        return None
+
+    def _review_match(self, req: ActionRequest, amount_usd: float, now: float
+                      ) -> Optional[TriggerMatch]:
+        """The policy's own "a person decides above this" line. It counts the day's
+        total to this payee, so ten payments just under the line are one payment
+        well over it. It stands whether or not the handoff layer is switched on:
+        this is a rule somebody wrote, not a score."""
+        scope_id, _ = self._scope_of(req)
+        policy = self.policies.get(scope_id)
+        rule = policy_engine.find_rule(policy, req.action) if policy else None
+        line = rule.conditions.review_above if rule else None
+        if line is None:
+            return None
+        total = self.spend.payee_spent(scope_id, req.counterparty, now) + amount_usd
+        if total <= line:
+            return None
+        return TriggerMatch(
+            InterventionTrigger.IRREVERSIBLE_ACTION,
+            f"'{req.counterparty}' would receive {total:,.2f} {self.fx.base} today, and a "
+            f"person decides above {line:,.2f}")
 
     @staticmethod
     def _telemetry(req: ActionRequest) -> tuple[str, int, int, float]:
@@ -233,6 +276,7 @@ class Gateway:
                   CheckResult(name="identity", passed=True, detail=identity_detail)]
 
         # 4. Currency normalization. A missing rate is a denial, never a guess.
+        unit = self.fx.base
         try:
             amount_usd = self.fx.to_usd(req.amount, req.currency)
         except MissingRate as exc:
@@ -241,11 +285,12 @@ class Gateway:
                               checks, req.amount, policy=policy)
         checks.append(CheckResult(
             name="fx_normalize", passed=True,
-            detail=(f"{req.amount:,.2f} {req.currency} = {amount_usd:,.2f} USD"
-                    if req.currency != "USD" else f"{amount_usd:,.2f} USD")))
+            detail=(f"{req.amount:,.2f} {req.currency} = {amount_usd:,.2f} {unit}"
+                    if req.currency != unit else f"{amount_usd:,.2f} {unit}")))
 
         # 5. Policy (granular permissions), evaluated against the USD figure.
-        pol_ok, pol_reason, pol_checks = policy_engine.evaluate(policy, req, now, amount_usd)
+        pol_ok, pol_reason, pol_checks = policy_engine.evaluate(
+            policy, req, now, amount_usd, unit)
         checks += pol_checks
         if not pol_ok:
             return GateResult(False, pol_reason, checks, amount_usd, policy=policy)
@@ -266,12 +311,22 @@ class Gateway:
                     f"Downstream systems not ready: {', '.join(missing)}",
                     checks, amount_usd, policy=policy)
 
+        # 6b. What this payee may receive, and whether this invoice is already paid.
+        if rule and (rule.conditions.payees is not None or rule.conditions.unique_reference):
+            payee = (rule.conditions.payees or {}).get(req.counterparty or "")
+            payee_ok, payee_reason, payee_checks = self.spend.check_payee(
+                scope_id, req.counterparty, amount_usd, payee.limit if payee else None,
+                self._reference_of(req), rule.conditions.unique_reference, now, unit)
+            checks += payee_checks
+            if not payee_ok:
+                return GateResult(False, payee_reason, checks, amount_usd, policy=policy)
+
         # 7. Spend caps (per-txn, daily, per-MCC, fleet) + velocity. A mandate
         # spends the DELEGATOR's budget: counters run under the scope agent, so
         # delegation is never a second, uncounted wallet.
         velocity = self._velocity_for(policy, req.action)
         spend_ok, spend_reason, spend_checks = self.spend.check(
-            scope_id, amount_usd, req.mcc, policy.caps, velocity, now)
+            scope_id, amount_usd, req.mcc, policy.caps, velocity, now, unit)
         checks += spend_checks
         if not spend_ok:
             return GateResult(False, spend_reason, checks, amount_usd, policy=policy,
@@ -292,7 +347,7 @@ class Gateway:
 
     # ---- commit ----------------------------------------------------------
     def _commit_allow(self, req: ActionRequest, amount_usd: float, seq: Optional[int],
-                      now: float) -> None:
+                      now: float) -> Optional[dict]:
         # A downstream becomes ready only as a consequence of an ALLOWed,
         # audited provisioning action. An agent cannot assert readiness; it has
         # to pass every control first, which is what keeps the readiness gate
@@ -302,13 +357,54 @@ class Gateway:
             if isinstance(system, str):
                 self.downstream.mark_ready(self._readiness_subject(req), system, now)
         scope_id, _ = self._scope_of(req)
-        self.spend.reserve(scope_id, amount_usd, req.mcc, now)
+        reference = self._reference_of(req)
+        # Counted before the rail is asked, so a payment can never be in flight
+        # and missing from the caps.
+        self.spend.reserve(scope_id, amount_usd, req.mcc, now,
+                           payee=req.counterparty, reference=reference)
+        settlement = None
+        if self.ledger is not None and seq is not None:
+            policy = self.policies.get(scope_id)
+            rule = policy_engine.find_rule(policy, req.action) if policy else None
+            payee = ((rule.conditions.payees or {}).get(req.counterparty or "")
+                     if rule else None)
+            _, settlement = self.ledger.pay(
+                audit_seq=seq, agent_id=req.agent_id, counterparty=req.counterparty,
+                amount_usd=amount_usd, now=now,
+                # The account comes from the policy, never from the request: even
+                # an agent that got this far cannot choose where the money lands.
+                details={"payee": req.counterparty or "", "invoice": reference,
+                         "account": payee.account if payee else "",
+                         "action": req.action})
+        if settlement is not None and not settlement.get("ok"):
+            if settlement.get("status") != "unknown":
+                self.spend.release(scope_id, amount_usd, req.mcc, now,
+                                   payee=req.counterparty, reference=reference)
+            self._audit_settlement(req, settlement, amount_usd, now)
+            return settlement
         if req.counterparty and self.store is not None:
             self.store.record_counterparty(req.agent_id, req.counterparty, amount_usd, now)
-        if self.ledger is not None and seq is not None:
-            self.ledger.post_payment(audit_seq=seq, agent_id=req.agent_id,
-                                     counterparty=req.counterparty,
-                                     amount_usd=amount_usd, now=now)
+        if settlement is not None and settlement.get("payment_id"):
+            self._audit_settlement(req, settlement, amount_usd, now)
+        return settlement
+
+    def _audit_settlement(self, req: ActionRequest, settlement: dict,
+                          amount_usd: float, now: float) -> None:
+        """Put the rail's answer in the chain beside the decision that caused it."""
+        ok = bool(settlement.get("ok"))
+        try:
+            self.audit.append(
+                agent_id=req.agent_id, action="payment.sent" if ok else "payment.not_sent",
+                amount=req.amount, currency=req.currency, amount_usd=amount_usd,
+                counterparty=req.counterparty, mcc=req.mcc,
+                outcome=Outcome.ALLOW if ok else Outcome.DENY,
+                reason=(f"{settlement.get('rail')}: {settlement.get('payment_id')}" if ok
+                        else f"{settlement.get('rail')}: {settlement.get('error') or 'declined'}"),
+                policy_id=None, risk_score=0, timestamp=now,
+                actor_type=ActorType.SYSTEM, actor_id="payment-rail",
+                event_type=EventType.CONTROL)
+        except AuditWriteFailure:
+            pass
 
     # ---- the pipeline ----------------------------------------------------
     def decide(self, req: ActionRequest, now: Optional[float] = None) -> DecisionResponse:
@@ -337,10 +433,20 @@ class Gateway:
             # action that failed a hard control is already denied, and putting
             # it in front of a human would be inviting them to overrule
             # enforcement rather than to judge risk.
+            twin = self._already_waiting(req) if gate.allowed else None
+            if twin is not None:
+                gate = GateResult(
+                    False, f"Already waiting for a person as #{twin}",
+                    gate.checks + [CheckResult(name="already_waiting", passed=False,
+                                               detail=f"held as #{twin}, not answered yet")],
+                    gate.amount_usd, policy=gate.policy, velocity=gate.velocity)
             matches = []
             if gate.allowed:
                 matches = self.intervention.evaluate(
                     req, risk_score=gate.risk_score, amount_usd=gate.amount_usd)
+                review = self._review_match(req, gate.amount_usd, now)
+                if review is not None:
+                    matches = self.intervention._ordered([*matches, review])
             # With the handoff layer switched off, the original risk-threshold
             # hold still stands on its own. Turning off context must never turn
             # off the control the context was describing.
@@ -365,7 +471,7 @@ class Gateway:
                 resp = self._finalize(req, Outcome.ALLOW, "Approved", gate.checks,
                                       gate.risk_score, t0, now, gate.amount_usd, pv)
                 if resp.outcome == Outcome.ALLOW:
-                    self._commit_allow(req, gate.amount_usd, resp.seq, now)
+                    resp.settlement = self._commit_allow(req, gate.amount_usd, resp.seq, now)
 
         if self.incidents is not None:
             self.incidents.record_decision(req.agent_id, resp.outcome, now)
@@ -533,7 +639,7 @@ class Gateway:
                 actor_type=ActorType.OPERATOR, actor_id=operator,
                 event_type=EventType.APPROVAL)
             if resp.outcome == Outcome.ALLOW:
-                self._commit_allow(req, gate.amount_usd, resp.seq, now)
+                resp.settlement = self._commit_allow(req, gate.amount_usd, resp.seq, now)
                 # Point the record at the release, not at the hold. A stage whose
                 # prerequisite reads the audit chain would otherwise find the
                 # HOLD record forever and refuse to run everything downstream of
