@@ -3,8 +3,11 @@
 Only `backend/public_app.py` goes online. It has no accounts, no database and
 nothing that visitors share.
 
-1. Create a web service on Render from this repository and choose **Docker**, with
-   `Dockerfile.demo`. `render.yaml` has the same settings.
+1. Create one **Web Service** on Render from this repository. Set the branch to the one
+   this file is on, the language to **Docker** and the Dockerfile path to
+   `./Dockerfile.demo`. Don't use the Blueprint option: `render.yaml` also describes the
+   operator console, whose sign-ins are published in this repository, and a Blueprint
+   would put both online.
 2. Pick a plan that doesn't sleep. The free one sleeps after 15 minutes without
    visitors and takes about a minute to wake, which loses people who tap a link.
    The smallest paid one was listed at $7 a month on 29 December 2026.
