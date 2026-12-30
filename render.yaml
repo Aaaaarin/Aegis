@@ -25,6 +25,10 @@ services:
     envVars:
       - key: AEGIS_TRUST_PROXY
         value: "1"
+      - key: ANTHROPIC_API_KEY       # optional: a real AI reads what visitors write
+        sync: false
+      - key: AEGIS_AI_DAILY_USD      # the most it may spend in a day
+        value: "1"
       - key: AEGIS_CONTACT_URL       # your LinkedIn profile, for "Talk to us"
         sync: false
       - key: RAZORPAY_KEY_ID         # optional, rzp_test_... only

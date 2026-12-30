@@ -1794,6 +1794,7 @@ _NO_CACHE = {"Cache-Control": "no-cache, must-revalidate"}
 # The public page and the developer sandbox, served here too so a local run shows
 # everything. Strangers get public_app.py on its own, never this app: this one has
 # operator accounts and state that every visitor would share.
+public_app.start_ai()
 app.router.routes.append(Route("/", public_app.page))
 app.router.routes.extend(public_app.api_routes)
 

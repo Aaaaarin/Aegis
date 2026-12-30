@@ -2,8 +2,8 @@
 FROM python:3.12-slim
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_NO_CACHE_DIR=1
 WORKDIR /app
-COPY requirements-demo.txt .
-RUN pip install -r requirements-demo.txt
+COPY requirements-demo.txt requirements-ai.txt ./
+RUN pip install -r requirements-ai.txt
 COPY backend backend
 COPY sdk sdk
 COPY frontend frontend

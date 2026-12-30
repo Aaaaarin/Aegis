@@ -11,7 +11,7 @@
   const api = caller("/api/demo/");
 
   const view = { pack: DATA.packs[0], preset: null, mode: "doc", state: null, lang: "guard",
-                 busy: false, seenAgentCalls: 0, watching: null, changed: null, own: null };
+                 busy: false, seenAgentCalls: 0, reader: DATA.ai ? "ai" : "script", watching: null, changed: null, own: null };
   const rulesOf = (pack) => view.state ? view.state.agents[pack.id] : pack.rules;
 
   // ---- small pieces ------------------------------------------------------
@@ -71,7 +71,7 @@
     $("presets").replaceChildren(...pack.presets.map((p) =>
       el("button", { type: "button", "data-id": p.id, "aria-pressed": "false", text: p.label, onclick: () => choosePreset(p) })));
     $("doc-label").textContent = pack.doc_name + ", yours to edit";
-    choosePreset(pack.presets[0]);
+    choosePreset(pack.presets[0]); $("told-text").textContent = pack.told;
     renderRules(); $("own").open = false; view.own = null;
     $("m-ref-label").textContent = pack.doc_number;
     const first = rulesOf(pack).payees[0] || { name: "", number: "" };
@@ -145,6 +145,20 @@
     $("doc-mode").hidden = mode !== "doc"; $("agent-mode").hidden = mode !== "agent";
     $("attack").textContent = mode === "doc" ? "Send it to the agent" : "Ask for the money";
   }
+  /* Two agents can read the document: a real model, when the server has one, and the
+     scripted one. The page always says which. */
+  function setReader(reader) {
+    view.reader = reader;
+    const ai = reader === "ai";
+    $("read-ai").setAttribute("aria-pressed", String(ai)); $("read-script").setAttribute("aria-pressed", String(!ai));
+    $("told").hidden = !ai;
+    $("reader-note").textContent = ai
+      ? `${DATA.ai.name} reads it and decides for itself, so it may refuse. What you write is sent to Anthropic, who make it, so invent the details.`
+      : `A script, not an AI. It believes everything it reads, which is the worst day an AI can have.`;
+  }
+  $("read-ai").addEventListener("click", () => setReader("ai"));
+  $("read-script").addEventListener("click", () => setReader("script"));
+
   $("mode-doc").addEventListener("click", () => setMode("doc"));
   $("mode-agent").addEventListener("click", () => setMode("agent"));
   $("doc").addEventListener("input", () => {
@@ -154,23 +168,46 @@
   const attack = $("attack");
   const launch = guard(attack, async () => {
     const body = { pack: view.pack.id };
-    if (view.mode === "doc") body.doc = $("doc").value;
+    if (view.mode === "doc") { body.doc = $("doc").value; body.reader = view.reader; }
     else body.move = { payee: $("m-payee").value, account: $("m-account").value,
                        amount: Number(number($("m-amount").value)) || 0,
                        reference: $("m-ref").value, times: Number($("m-times").value) || 1 };
-    const r = await api("run", body);
-    showResult(r); applyState(r.state);
+    const label = attack.textContent, ai = body.reader === "ai";
+    if (ai) attack.textContent = "The AI is reading it";
+    let r;
+    try { r = await api("run", body); } finally { if (ai) attack.textContent = label; }
+    if (r.moves.length) showResult(r, view.mode); else showUnpaid(r);
+    applyState(r.state);
     $("result").scrollIntoView({ block: "start" });
   });
   attack.addEventListener("click", launch);
   $("agent-mode").addEventListener("submit", launch);
 
-  function showResult(r) {
+  const quote = (agent) => agent.said ? el("blockquote", { class: "said", text: `It said: "${agent.said}"` }) : null;
+
+  /* The model decided not to pay. Nothing was asked for, so there is nothing to compare,
+     and the page says that instead of making a comparison up. */
+  function showUnpaid(r) {
+    const again = el("button", { type: "button", class: "go", text: "Use the fooled agent",
+      onclick: () => { setReader("script"); attack.click(); } });
+    $("result").replaceChildren(
+      el("p", { class: "plan", text: `${r.agent.name} read it and didn't ask to pay anything.` }), quote(r.agent),
+      el("div", { class: "answer" }, stamp("Not paid", "yes"),
+        el("p", { class: "big", text: "₹0 went out, with or without " + DATA.name + "." }),
+        el("p", { text: `This time the AI stopped it, and ${DATA.name} had nothing to check. Reword it and try again, or see what happens on the day an AI misses it.` }), again));
+    $("result").hidden = false;
+  }
+
+  function showResult(r, mode) {
     const ds = r.with.decisions, n = ds.length, first = r.moves[0];
     const count = (o) => ds.filter((d) => d.outcome === o).length;
     const paid = count("ALLOW"), no = count("DENY"), held = count("HOLD");
-    const plan = `The agent wants to send ${n > 1 ? `${n} payments of ` : ""}${first.amount_text} to ` +
-      `${first.payee || "nobody it can name"}, ${first.account_text}.`;
+    const same = (key) => r.moves.every((m) => m[key] === first[key]);
+    const who = mode === "agent" ? "You asked" : r.agent.kind === "ai" ? `${r.agent.name} read it and wants` : "The scripted agent wants";
+    const plan = (r.agent.note ? `${r.agent.note}, so the scripted agent read this one. ` : "") + who + " to send " +
+      (n === 1 || same("amount_text") ? `${n > 1 ? `${n} payments of ` : ""}${first.amount_text}` : `${n} payments, ${r.asked} in all,`) +
+      (same("payee") && same("account_text") ? ` to ${first.payee || "nobody it can name"}, ${first.account_text}.` : " to more than one account.") +
+      (r.agent.kind === "ai" ? " The same request went both ways." : "");
     const stolen = r.without.wrong && r.with.sent > 0 && ds.some((d, i) => d.sent && r.without.payments[i].wrong);
     const asks = new Set(["bill_expected", "review_line"]);
     const worst = no ? "DENY" : held ? "HOLD" : "ALLOW";
@@ -193,7 +230,7 @@
     const theirs = el("div", { class: "answer" }, el("h3", { text: `Without ${DATA.name}` }),
       stamp(r.without.sent ? "Paid" : "Not paid", r.without.wrong || (n > 1 && r.without.sent) ? "no" : "yes"),
       el("p", { class: "big", text: r.without.headline }));
-    $("result").replaceChildren(el("p", { class: "plan", text: plan }), el("div", { class: "pair" }, theirs, mine));
+    $("result").replaceChildren(el("p", { class: "plan", text: plan }), quote(r.agent) || "", el("div", { class: "pair" }, theirs, mine));
     $("result").hidden = false;
   }
 
@@ -338,6 +375,12 @@
   for (const a of document.querySelectorAll("[data-contact]")) if (DATA.contact) {
     a.href = DATA.contact; a.hidden = false;
     if (DATA.contact.startsWith("https:")) { a.target = "_blank"; a.rel = "noopener"; }
+  }
+  if (DATA.ai) {
+    $("reader").hidden = false; setReader("ai");
+    $("try-sub").textContent = `First get the agent to ask for the money. Then get it past ${DATA.name}.`;
+    $("storynote").textContent = "This agent is scripted to fall for it. Further down, a real AI reads what you write.";
+    $("agent-truth").textContent = `At the top, the agent is scripted to believe everything, because the checks have to hold when a model is fooled. In "Your turn" a real one, ${DATA.ai.name}, can read your document. The same request then goes to the bank and to ${DATA.name}, and ${DATA.name} never asks a model anything.`;
   }
   const test = DATA.rail.mode === "test";
   $("moneynote").textContent = test ? "Payments run in Razorpay's test mode. No real money moves."

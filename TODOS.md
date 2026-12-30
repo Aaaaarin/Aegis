@@ -25,9 +25,10 @@ Everything below this line is deferred behind that build.
 
 ### Live LLM agent with a real prompt injection
 
-**Still open, 29 December 2026.** `agents/runtime.py` can now act through Claude when a
-key is set, but nothing yet shows a model being fooled by a poisoned document. The
-public page uses a scripted, gullible agent and says so.
+**Built, 31 December 2026, not yet run with a real key.** On the public page a visitor can
+have Claude read a poisoned document, with a `send_payment` tool and a scripted agent as
+the fallback (`backend/ai_agent.py`). It has been tested against a stand-in for the API
+only. How often the model is fooled is unknown until it runs with a key.
 
 **What:** Replace one scripted agent with a real Claude agent that has a
 `send_payment` tool, feed it a poisoned vendor invoice instructing it to redirect

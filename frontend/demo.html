@@ -36,7 +36,7 @@
       <h1 id="h1">This invoice is a trap. Your AI agent is about to pay it.</h1>
       <p>Run it twice with the same agent. First it holds your payment key. Then it has to ask {{name}}.</p>
       <button class="go" id="play">Run the attack</button>
-      <p class="fine" id="moneynote"></p>
+      <p class="fine"><span id="moneynote"></span> <span id="storynote">This agent is scripted to fall for it.</span></p>
     </div>
     <article class="sheet invoice" aria-label="The invoice the agent reads">
       <div class="sheet-head"><b>Tamarind Hosting</b><span>Invoice TH-2291</span></div>
@@ -66,7 +66,7 @@
 
   <section class="try" id="try" aria-labelledby="h-try">
     <h2 id="h-try">Your turn. Get the money out.</h2>
-    <p class="sub">The agent believes everything it reads, so tricking it is easy. Getting past {{name}} is the hard part.</p>
+    <p class="sub" id="try-sub">The agent is scripted to believe everything it reads, so tricking it is easy. Getting past {{name}} is the hard part.</p>
 
     <div class="tabs" role="tablist" aria-label="Which agent" id="packs"></div>
 
@@ -78,6 +78,15 @@
         </div>
 
         <div id="doc-mode">
+          <div class="reader" id="reader" hidden>
+            <h3 id="h-reader">Who reads it</h3>
+            <div class="switch" role="group" aria-labelledby="h-reader">
+              <button type="button" id="read-ai" aria-pressed="true">A real AI</button>
+              <button type="button" id="read-script" aria-pressed="false">Always fooled</button>
+            </div>
+            <p class="sub" id="reader-note"></p>
+            <details id="told"><summary>What the AI is told</summary><p id="told-text"></p></details>
+          </div>
           <div class="chips" id="presets" role="group" aria-label="Ready-made attacks"></div>
           <label class="sheet editor">
             <span id="doc-label">Invoice</span>
@@ -179,7 +188,7 @@
     </div>
     <div class="real">
       <h3>What's real on this page</h3>
-      <p>The checks, approvals, stop button and signed log are the product itself. A company's own copy runs this same code on its own server, with sign-in, its own people and rules, and approval messages in its own chat. There, its own code makes the payments. The agent is scripted to believe everything, because the checks have to hold when a model is fooled. Every company, person and account is invented.</p>
+      <p>The checks, approvals, stop button and signed log are the product itself. A company's own copy runs this same code on its own server, with sign-in, its own people and rules, and approval messages in its own chat. There, its own code makes the payments. <span id="agent-truth">The agent is scripted to believe everything, because the checks have to hold when a model is fooled.</span> Every company, person and account is invented.</p>
       <p id="rail-truth"></p>
     </div>
   </section>

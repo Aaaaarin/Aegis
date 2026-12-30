@@ -17,9 +17,47 @@ nothing that visitors share.
    generate a key, add test balance, and set `RAZORPAY_KEY_ID` (starts `rzp_test_`),
    `RAZORPAY_KEY_SECRET` and `RAZORPAYX_ACCOUNT_NUMBER` on Render. Test mode needs no
    KYC and no IP allowlist. Without these the page says payments are pretend.
-5. Open the page on a phone, run the attack, approve a payment, copy the Python
+5. Optional, for a real AI agent: see below. Without a key the page says that its agent
+   is scripted.
+6. Open the page on a phone, run the attack, approve a payment, copy the Python
    snippet and run it, then open a waiting payment on its own page.
 
 Keep it to one instance and one worker: sandboxes live in memory, so a restart or a
 new deploy clears them. It holds 400 visitors' sandboxes at once in 512 MB, and drops
 the least recently used when full.
+
+## The real AI agent
+
+It's off until the server has a key. To turn it on:
+
+1. In the [Claude Console](https://platform.claude.com/), buy a small amount of credit and
+   leave auto-reload off. Then the credit you bought is the most that can ever be spent.
+2. Create an API key just for this page. If you use the Console for anything else, make a
+   workspace for the key and give it a monthly spend limit.
+3. On Render, under Environment, add these and deploy:
+
+| Name | Value |
+|---|---|
+| `ANTHROPIC_API_KEY` | the key. Type it only there, never in a file or a chat |
+| `AEGIS_AI_DAILY_USD` | the most it may spend in a day, in dollars. `1` if you leave it out |
+| `AEGIS_AI_MODEL` | leave it out for `claude-haiku-5-5`, or `claude-sonnet-5-6` |
+
+The service's log then has a line like `AI agent: on, Claude Haiku 5.5, at most $1.00 a day.`
+If it says `off` or `refused (401)`, the setting or the key is wrong.
+
+**What it costs.** One try is about 1,000 tokens in and 100 to 400 out. At the prices listed
+on 31 December 2026 ($0.10 and $0.50 per million), that's roughly $0.0003, so $1 covers
+about 3,000 tries. That is worked out from the length of the text, not measured on a bill.
+One try can't pass $0.002. With Sonnet 5.6 it's about 20 times as much.
+
+**What keeps it inside the limit.** The most a call could cost is set aside before it's
+made, so a crowd at the same moment can't pass the limit. One address gets a fifth of the
+day. The count starts again at midnight UTC, and also when the server restarts, which is why
+the limit in step 1 matters.
+
+**When it can't answer** (no credit, a wrong key, the limit reached, more than 12 seconds),
+the scripted agent reads the document and the page says so. After a refused key it waits
+10 minutes before it tries again, or you can redeploy.
+
+What a visitor writes under "A real AI" is sent to Anthropic, and the page tells them.
+Your key stays on the server: it's never in the page, an error or the log.

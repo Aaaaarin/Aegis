@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import sys
+from contextlib import asynccontextmanager
 from html import escape
 from pathlib import Path
 
@@ -24,6 +25,7 @@ from starlette.routing import Route
 import config
 from agent_api import (Buckets, agent_routes, answer, bearer, caller, error, is_https,
                        json_body)
+from ai_agent import AiAgent, Unusable
 from desk import DeskError, account_label, limit_label, rupees
 from packs import PACKS, Pack
 from rails import RazorpayXTestRail
@@ -52,6 +54,13 @@ sandboxes = Sandboxes(provider_factory=_provider, spare=lambda: provider_calls.t
 new_sandboxes = Buckets(capacity=120, per_minute=60)
 actions = Buckets(capacity=60, per_minute=90)
 key_failures = Buckets(capacity=30, per_minute=10)
+ai: AiAgent | None = None            # the real model, once the server has a key
+ai_pace = Buckets(capacity=10, per_minute=8)
+
+
+def start_ai() -> None:
+    global ai
+    ai = AiAgent.from_env()
 
 
 def _pack(body: dict) -> Pack:
@@ -61,9 +70,10 @@ def _pack(body: dict) -> Pack:
     return pack
 
 
-def demo(work, *, create: bool = False):
+def demo(work, *, create: bool = False, first=None):
     """Wrap a sandbox operation: find the visitor's sandbox, run off the event
-    loop, and turn anything the visitor should read into a plain message."""
+    loop, and turn anything the visitor should read into a plain message. `first` is
+    awaited before the sandbox is locked, for the one thing that takes seconds."""
 
     async def handler(request: Request) -> Response:
         try:
@@ -79,9 +89,11 @@ def demo(work, *, create: bool = False):
             if request.method == "POST" and not actions.take(box.id):
                 return error("That's a lot of tries in a minute. Wait a few seconds.", 429)
 
+            more = [await first(request, box, body)] if first else []
+
             def locked():
                 with box.lock:
-                    return work(box, body)
+                    return work(box, body, *more)
             result = await run_in_threadpool(locked)
         except DeskError as exc:
             return error(str(exc), exc.status)
@@ -94,9 +106,30 @@ def demo(work, *, create: bool = False):
     return handler
 
 
-def _run(box: Sandbox, body: dict) -> dict:
+async def _read(request: Request, box: Sandbox, body: dict):
+    """Let the real AI read the document, when the visitor chose it and it can."""
+    pack, doc = _pack(body), body.get("doc")
+    if body.get("reader") != "ai" or not isinstance(doc, str) or not doc.strip():
+        return None
+    try:
+        if ai is None:
+            raise Unusable("The AI isn't switched on")
+        if not ai_pace.take(box.id):
+            raise Unusable("That's a lot for the AI in one minute")
+        return await ai.read(pack, doc, box.conditions(pack.agent_id).payees or {}, caller(request))
+    except Unusable as exc:
+        return exc
+
+
+def _run(box: Sandbox, body: dict, read=None) -> dict:
     pack = _pack(body)
-    return box.run(pack, moves_from(pack, body, box.conditions(pack.agent_id).payees))
+    if read is None or isinstance(read, Unusable):
+        result = box.run(pack, moves_from(pack, body, box.conditions(pack.agent_id).payees))
+        return {**result, "agent": {"kind": "script", "note": read.note if read else ""}}
+    agent = {"kind": "ai", "name": ai.name, "said": read.said}
+    if not read.moves:                   # it chose not to pay, and that is the result
+        return {"moves": [], "agent": agent, "state": box.state()}
+    return {**box.run(pack, read.moves), "agent": agent}
 
 
 def _seq(body: dict) -> int:
@@ -180,11 +213,13 @@ def page_config() -> dict:
     provider = _provider("")
     return {
         "name": config.product_name(), "contact": config.contact_url(),
+        "ai": {"name": ai.name} if ai else None,
         "rail": {"name": provider.name if provider else "Simulated bank",
                  "mode": provider.mode if provider else "simulated"},
         "packs": [{
             "id": p.id, "label": p.label, "agent": p.agent_name, "noun": p.noun,
             "doc_name": p.doc_name, "doc_number": p.doc_number, "action": p.action,
+            "told": ai.instructions(p) if ai else "",
             "history": [{"payee": a, "reference": b} for a, b, _ in p.history],
             "presets": [{"id": q.id, "label": q.label, "doc": q.doc, "attack": q.attack}
                         for q in p.presets],
@@ -272,7 +307,7 @@ def _post(name: str, work) -> Route:
 api_routes = [
     Route("/api/demo/state", demo(lambda box, _b: box.state())),
     Route("/api/demo/start", demo(lambda box, _b: box.state(), create=True), methods=["POST"]),
-    Route("/api/demo/run", demo(_run, create=True), methods=["POST"]),
+    Route("/api/demo/run", demo(_run, create=True, first=_read), methods=["POST"]),
     Route("/api/demo/go-around", demo(lambda box, b: box.go_around(_pack(b)), create=True), methods=["POST"]),
     *[_post(name, work) for name, work in (*RULES.items(), *ANSWERS.items())],
     Route("/api/demo/check-log", demo(lambda box, _b: box.check_log()), methods=["POST"]),
@@ -287,7 +322,13 @@ api_routes = [
     *files,
 ]
 
-app = Starlette(routes=[
+@asynccontextmanager
+async def _started(_app):
+    start_ai()
+    yield
+
+
+app = Starlette(lifespan=_started, routes=[
     Route("/", page),
     *api_routes,
     Route("/vendor/fonts/{name}", font),

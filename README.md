@@ -22,8 +22,15 @@ with nothing installed globally. Delete `.venv` to remove it.
 
 Each visitor gets a private sandbox with three ready-made policies (vendor bills,
 refunds, payroll), 14 cases to run, room for their own vendor, bills and limits, an
-approval queue, a stop button and a signed log. The agent on the page is scripted to believe everything it reads, on purpose:
-the checks have to hold when the model has been fooled.
+approval queue, a stop button and a signed log. The agent on the page is scripted to
+believe everything it reads, on purpose: the checks have to hold when the model has been
+fooled.
+
+A real AI can read what visitors write as well. Install `requirements-ai.txt` instead,
+set `ANTHROPIC_API_KEY`, and "Your turn" gets a switch between Claude Haiku 5.5 and the
+scripted agent. The model may refuse a trap, and the page shows it when it does. It stops
+at `AEGIS_AI_DAILY_USD` a day (default 1), and the scripted agent takes over and says so.
+Aegis itself never asks a model anything.
 
 ## Run it for your company
 

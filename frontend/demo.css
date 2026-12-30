@@ -90,6 +90,9 @@ main > section.try, .room, .around, .connect, .end { padding-top:46px; padding-b
 .switch { display:flex; border:1.5px solid var(--stamp); border-radius:6px; overflow:hidden; justify-self:start; }
 .switch button { border:0; background:transparent; color:var(--stamp-deep); font-weight:600; padding:9px 15px; min-height:44px; }
 .switch button[aria-pressed="true"] { background:var(--stamp); color:#fff; }
+.reader { display:grid; gap:8px; justify-items:start; margin-bottom:14px; }
+.reader .sub { margin:0; }
+.reader details p { white-space:pre-line; background:var(--paper); border:1px solid var(--rule); border-radius:3px; padding:14px 16px; font-size:.95rem; }
 .chips { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:12px; }
 .chips button { white-space:normal; border:1px solid var(--rule); background:var(--paper); border-radius:6px; padding:9px 13px; min-height:44px; text-align:left; font-size:.97rem; }
 .chips button[aria-pressed="true"] { border-color:var(--stamp); background:var(--stamp-wash); color:var(--stamp-deep); font-weight:600; }
@@ -124,6 +127,7 @@ textarea { display:block; width:100%; border:0; background:transparent; padding:
 .result .plan { color:var(--ink-2); max-width:70ch; }
 .result .pair { display:grid; gap:16px; }
 .answer { background:var(--paper); border:1px solid var(--rule); border-radius:3px; padding:18px; display:grid; gap:10px; justify-items:start; align-content:start; }
+.said { border-left:3px solid var(--rule); padding-left:14px; margin:0; max-width:66ch; overflow-wrap:anywhere; }
 .answer h3 { color:var(--ink-2); font-weight:500; }
 .answer .big { font-size:1.28rem; font-weight:600; line-height:1.25; }
 .answer ul { display:grid; gap:0; width:100%; }

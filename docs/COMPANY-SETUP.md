@@ -58,9 +58,10 @@ except Refused as no:
 
 Use `refund.issue` for a refunds agent and `payroll.pay` for a payroll agent.
 
-Then take the payment key away from the agent itself. If the agent can read the key,
-it can pay without asking. Keep the key with this code, in a process the agent can only
-call. For an agent that speaks MCP, `aegis_mcp.py` is that process: give it
+Then take the payment key away from the agent itself. If the agent can read the key, it
+can pay without asking. Keep the key with this code, in a process the agent can only
+call. The agent can be any model, or none: Aegis never asks one, and needs no AI key.
+For an agent that speaks MCP, `aegis_mcp.py` is that process: give it
 `AEGIS_PAY_COMMAND`, your own program that makes one payment.
 
 Try three calls before you trust it: a bill you listed, the same one again, and one from
