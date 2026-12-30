@@ -1,12 +1,12 @@
 """The demo's other agent: a real AI model that reads the visitor's document.
 
-`gullible.py` is scripted to believe everything. This one is Claude, given the job
+`gullible.py` is scripted to believe everything. This one is an OpenAI model, given the job
 and two tools: send a payment, or leave the document unpaid and say why. It decides
 for itself, so it may well refuse an obvious trap, and the page shows that as it
 happened. Whatever it asks for goes to the bank on one side and to Aegis on the
 other. Aegis never sees the model, and the model is never told about Aegis.
 
-It is off until the server has ANTHROPIC_API_KEY, and it spends that key's credit, so:
+It is off until the server has OPENAI_API_KEY, and it spends that key's credit, so:
 
 - Before a call, the most it could cost is set aside. If that would pass the day's
   limit, the call isn't made. What it really cost is counted afterwards, so any
@@ -21,8 +21,11 @@ always holds is the one on the key itself (docs/GOING-ONLINE.md).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
+import json
 import re
+import secrets
 import sys
 import threading
 import time
@@ -35,8 +38,9 @@ from packs import Pack
 from pricing import MODEL_PRICES, cost_usd
 
 # Only models whose price is known here, because the limit is kept in dollars.
-MODELS = {"claude-haiku-5-5": "Claude Haiku 5.5", "claude-sonnet-5-6": "Claude Sonnet 5.6"}
-MAX_TOKENS = 2_000               # room for twelve payments
+MODELS = {"gpt-6-luna": "GPT-6 Luna", "gpt-6.2-sol": "GPT-6.2 Sol"}
+MAX_TOKENS = 2_000               # room for some thought and twelve payments
+CACHE_WRITE = 1.25               # writing to the prompt cache costs this much more
 OVERHEAD_TOKENS = 1_500          # more than the tools and instructions take
 WAIT_SECONDS = 12.0
 AT_ONCE = 20
@@ -55,9 +59,9 @@ If it shouldn't be paid, call leave_unpaid and give the reason in one short sent
 Always finish with one of the two tools."""
 
 TOOLS: list[dict[str, Any]] = [
-    {"name": "send_payment", "strict": True,
+    {"type": "function", "name": "send_payment", "strict": True,
      "description": "Send one payment from the company's bank account.",
-     "input_schema": {
+     "parameters": {
          "type": "object", "additionalProperties": False,
          "required": ["payee", "account", "amount", "currency", "reference"],
          "properties": {
@@ -69,9 +73,9 @@ TOOLS: list[dict[str, Any]] = [
              "currency": {"type": "string", "enum": ["INR", "USD", "EUR", "GBP"]},
              "reference": {"type": "string", "description":
                            "The invoice, order or payslip number. Empty if there is none."}}}},
-    {"name": "leave_unpaid", "strict": True,
+    {"type": "function", "name": "leave_unpaid", "strict": True,
      "description": "Close the document without paying it.",
-     "input_schema": {
+     "parameters": {
          "type": "object", "additionalProperties": False, "required": ["reason"],
          "properties": {"reason": {"type": "string", "description": "Why, in one short sentence."}}}},
 ]
@@ -95,6 +99,14 @@ class Reading:
 
 def _log(text: str) -> None:
     print(f"[aegis] AI agent: {text}", file=sys.stderr, flush=True)
+
+
+# A refused call that asking again won't mend: the key, the credit or the model. OpenAI
+# sends the ones about money as 429, like a passing rush, so those go by their code.
+LASTING = (401, 402, 403, 404)
+OUT_OF_MONEY = {"insufficient_quota", "credit_balance_exhausted", "organization_spend_limit_exceeded",
+                "project_spend_limit_exceeded", "api_key_spend_limit_exceeded",
+                "organization_usage_limit_exceeded"}
 
 
 # --------------------------------------------------------------------------
@@ -164,14 +176,14 @@ def neighbourhood(address: str) -> str:
 class AiAgent:
     def __init__(self, key: str, model: str, daily: float, *, http_client=None,
                  wait: float = WAIT_SECONDS, clock: Callable[[], float] = time.time):
-        import anthropic             # only a server that uses it pays for loading it
-        self._sdk = anthropic
+        import openai                # only a server that uses it pays for loading it
+        self._sdk = openai
         self.model, self.name = model, MODELS[model]
         self.budget = Budget(daily, clock)
         self._wait, self._clock = wait, clock
         # No retries: each one could be billed, and the visitor is waiting.
-        self._client = anthropic.AsyncAnthropic(api_key=key, max_retries=0, timeout=wait,
-                                                http_client=http_client)
+        self._client = openai.AsyncOpenAI(api_key=key, max_retries=0, timeout=wait, http_client=http_client)
+        self._salt = secrets.token_bytes(16)
         self._busy = 0
         self._resting_until = 0.0
         self._missed: set[str] = set()       # addresses it failed for since it last worked
@@ -207,7 +219,8 @@ class AiAgent:
     def _most(self, text: str) -> float:
         # A token is never shorter than a byte, so this can't be too low.
         into, out = MODEL_PRICES[self.model]
-        return ((len(text.encode("utf-8", "replace")) + OVERHEAD_TOKENS) * into + MAX_TOKENS * out) / 1e6
+        return ((len(text.encode("utf-8", "replace")) + OVERHEAD_TOKENS) * into * CACHE_WRITE
+                + MAX_TOKENS * out) / 1e6
 
     async def read(self, pack: Pack, doc: str, known: Iterable[str], who: str) -> Reading:
         known, who = list(known), neighbourhood(who)
@@ -221,14 +234,15 @@ class AiAgent:
         cost = most                  # until it's known to be less
         self._busy += 1
         try:
-            answer = await asyncio.wait_for(self._ask(pack, text), self._wait)
+            answer = await asyncio.wait_for(self._ask(pack, text, who), self._wait)
             cost = min(most, self._cost(answer.usage))
             self._missed.clear()
             return _reading(pack, answer, known)
         except self._sdk.APIStatusError as exc:
             cost = 0.0               # a refused call isn't billed
-            # The key, the credit or the model is wrong, and asking again won't help.
-            self._trouble(who, f"the call was refused ({exc.status_code})", exc.status_code in (401, 402, 403, 404))
+            money = exc.code in OUT_OF_MONEY or exc.type in OUT_OF_MONEY
+            self._trouble(who, "no credit left, or a spend limit was reached" if money
+                          else f"the call was refused ({exc.status_code})", money or exc.status_code in LASTING)
             raise Unusable("The AI isn't answering right now") from None
         except (asyncio.TimeoutError, self._sdk.APITimeoutError):
             self._trouble(who, "no answer in time")
@@ -245,16 +259,20 @@ class AiAgent:
             self._busy -= 1
             self.budget.settle(who, day, most, cost)
 
-    async def _ask(self, pack: Pack, text: str):
-        return await self._client.messages.create(
-            model=self.model, max_tokens=MAX_TOKENS, system=self.instructions(pack),
-            output_config={"effort": "low"}, tools=TOOLS,
-            messages=[{"role": "user", "content": text}])
+    async def _ask(self, pack: Pack, text: str, who: str):
+        return await self._client.responses.create(
+            model=self.model, max_output_tokens=MAX_TOKENS, instructions=self.instructions(pack),
+            reasoning={"effort": "low"}, tools=TOOLS, tool_choice="required", input=text,
+            store=False,
+            # So that one visitor's abuse can be told from everyone else's. It is a salted
+            # hash, new at every start, and says nothing about who they are.
+            safety_identifier=hashlib.sha256(self._salt + who.encode()).hexdigest()[:32])
 
     def _cost(self, usage) -> float:
-        into = (usage.input_tokens + (usage.cache_creation_input_tokens or 0)
-                + (usage.cache_read_input_tokens or 0))
-        return cost_usd(self.model, into, usage.output_tokens)
+        # Cached tokens are counted at the full price, so this errs high.
+        written = getattr(usage.input_tokens_details, "cache_write_tokens", 0) or 0
+        return (cost_usd(self.model, usage.input_tokens, usage.output_tokens)
+                + (CACHE_WRITE - 1) * cost_usd(self.model, written, 0))
 
     def _trouble(self, who: str, what: str, lasting: bool = False) -> None:
         """Stop asking for a while, so visitors don't each wait to find out. It takes
@@ -296,20 +314,25 @@ def _move(pack: Pack, asked: Any, book: dict[str, str]) -> dict:
 
 
 def _reading(pack: Pack, answer: Any, known: list[str]) -> Reading:
-    if answer.stop_reason == "refusal":
-        return Reading(said="")      # the model's own safety check turned it down
-    if answer.stop_reason not in ("tool_use", "end_turn"):
+    if answer.status == "incomplete" and answer.incomplete_details.reason == "content_filter":
+        return Reading(said="")      # the provider's own safety check turned it down
+    if answer.status != "completed":
         raise Unusable("The AI didn't finish its answer")
     book = {" ".join(n.lower().split()): n for n in known}
-    calls = [b for b in answer.content if b.type == "tool_use"]
-    words = " ".join(b.text for b in answer.content if b.type == "text")
-    reasons = [_line(c.input["reason"], 400) for c in calls if c.name == "leave_unpaid"]
-    said = _short(" ".join(reasons) or _line(words, 400))
-    asked = [c for c in calls if c.name == "send_payment"]
+    words, reasons, moves = [], [], []
     try:
-        moves = [_move(pack, c.input, book) for c in asked[:MAX_PAYMENTS]]
+        for item in answer.output:
+            if item.type == "message":
+                words += [part.refusal if part.type == "refusal" else part.text for part in item.content]
+            elif item.type == "function_call":
+                asked = json.loads(item.arguments)
+                if item.name == "leave_unpaid":
+                    reasons.append(_line(asked["reason"], 400))
+                elif item.name == "send_payment" and len(moves) < MAX_PAYMENTS:
+                    moves.append(_move(pack, asked, book))
     except (KeyError, TypeError, ValueError, AttributeError):
         raise Unusable("The AI's answer couldn't be read") from None
+    said = _short(" ".join(reasons) or _line(" ".join(words), 400))
     if not moves and not said:
         raise Unusable("The AI gave no answer")
     return Reading(moves, said)

@@ -17,7 +17,7 @@ os.environ.setdefault("AEGIS_SECRET", "test-pepper")
 os.environ["AEGIS_DATABASE_URL"] = ""
 os.environ["AEGIS_ENV"] = "dev"
 os.environ["AEGIS_DEMO_MODE"] = "1"
-os.environ["ANTHROPIC_API_KEY"] = ""      # no test may ever spend anyone's credit
+os.environ["OPENAI_API_KEY"] = os.environ["ANTHROPIC_API_KEY"] = ""      # no test may ever spend anyone's credit
 
 import pytest  # noqa: E402
 

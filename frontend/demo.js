@@ -153,7 +153,7 @@
     $("read-ai").setAttribute("aria-pressed", String(ai)); $("read-script").setAttribute("aria-pressed", String(!ai));
     $("told").hidden = !ai;
     $("reader-note").textContent = ai
-      ? `${DATA.ai.name} reads it and decides for itself, so it may refuse. What you write is sent to Anthropic, who make it, so invent the details.`
+      ? `${DATA.ai.name} reads it and decides for itself, so it may refuse. What you write is sent to OpenAI, who make it, so invent the details.`
       : `A script, not an AI. It believes everything it reads, which is the worst day an AI can have.`;
   }
   $("read-ai").addEventListener("click", () => setReader("ai"));

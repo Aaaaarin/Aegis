@@ -33,10 +33,11 @@ Variables:
     RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, RAZORPAYX_ACCOUNT_NUMBER
                         RazorpayX test mode for the public sandbox. Test keys
                         only; without them payments go to a pretend bank.
-    ANTHROPIC_API_KEY   Turns on the real AI agent on the public page, and the hackathon
-                        console's agent workers. The gate itself never uses it.
+    ANTHROPIC_API_KEY   Read by the hackathon console's agent workers, never by the server.
+    OPENAI_API_KEY      Turns on the real AI agent on the public page. The gate itself
+                        never asks a model anything.
     AEGIS_AI_DAILY_USD  The most the public page's AI may spend in a day (default 1).
-    AEGIS_AI_MODEL      claude-haiku-5-5 (default) or claude-sonnet-5-6.
+    AEGIS_AI_MODEL      gpt-6-luna (default) or gpt-6.2-sol.
 """
 from __future__ import annotations
 
@@ -61,11 +62,11 @@ _TRUTHY = {"1", "true", "yes", "on"}
 
 
 def ai_key() -> str:
-    return os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    return os.environ.get("OPENAI_API_KEY", "").strip()
 
 
 def ai_model() -> str:
-    return os.environ.get("AEGIS_AI_MODEL", "").strip() or "claude-haiku-5-5"
+    return os.environ.get("AEGIS_AI_MODEL", "").strip() or "gpt-6-luna"
 
 
 def ai_daily_usd() -> float | None:

@@ -28,36 +28,42 @@ the least recently used when full.
 
 ## The real AI agent
 
-It's off until the server has a key. To turn it on:
+It's off until the server has an OpenAI key. You can host the page first and add the key
+later. To turn it on:
 
-1. In the [Claude Console](https://platform.claude.com/), buy a small amount of credit and
-   leave auto-reload off. Then the credit you bought is the most that can ever be spent.
-2. Create an API key just for this page. If you use the Console for anything else, make a
-   workspace for the key and give it a monthly spend limit.
+1. In the [OpenAI platform](https://platform.openai.com/), make a project just for this
+   page. In its project settings, open Limits, choose Edit spend limit, set a small monthly
+   amount and turn on "Enforce a hard limit". Leave auto recharge off when you add credit.
+2. Create an API key in that project.
 3. On Render, under Environment, add these and deploy:
 
 | Name | Value |
 |---|---|
-| `ANTHROPIC_API_KEY` | the key. Type it only there, never in a file or a chat |
+| `OPENAI_API_KEY` | the key. Type it only there, never in a file or a chat |
 | `AEGIS_AI_DAILY_USD` | the most it may spend in a day, in dollars. `1` if you leave it out |
-| `AEGIS_AI_MODEL` | leave it out for `claude-haiku-5-5`, or `claude-sonnet-5-6` |
+| `AEGIS_AI_MODEL` | leave it out for `gpt-6-luna`, or `gpt-6.2-sol` |
 
-The service's log then has a line like `AI agent: on, Claude Haiku 5.5, at most $1.00 a day.`
-If it says `off` or `refused (401)`, the setting or the key is wrong.
+The service's log then has a line like `AI agent: on, GPT-6 Luna, at most $1.00 a day.`
+If it says `off`, `refused (401)` or `no credit left`, that is what to fix.
 
-**What it costs.** One try is about 1,000 tokens in and 100 to 400 out. At the prices listed
-on 31 December 2026 ($0.10 and $0.50 per million), that's roughly $0.0003, so $1 covers
-about 3,000 tries. That is worked out from the length of the text, not measured on a bill.
-One try can't pass $0.002. With Sonnet 5.6 it's about 20 times as much.
+**Why GPT-6 Luna.** OpenAI recommends it for high-volume work where cost matters, and it's
+their cheapest current model on the price list. GPT-6.2 Sol is stronger, at 20 times the price.
+
+**What it costs.** One try is about 1,000 tokens in and 100 to 400 out. At
+[OpenAI's listed prices](https://developers.openai.com/api/docs/pricing) on 29 December 2026
+($0.10 in and $0.50 out per million), that's roughly $0.0003, so $1 covers about 3,000 tries.
+That is worked out from the length of the text, not measured on a bill. One try can't pass
+$0.003.
 
 **What keeps it inside the limit.** The most a call could cost is set aside before it's
 made, so a crowd at the same moment can't pass the limit. One address gets a fifth of the
 day. The count starts again at midnight UTC, and also when the server restarts, which is why
-the limit in step 1 matters.
+the hard limit in step 1 matters. OpenAI says its own limit can be passed by a little.
 
 **When it can't answer** (no credit, a wrong key, the limit reached, more than 12 seconds),
 the scripted agent reads the document and the page says so. After a refused key it waits
 10 minutes before it tries again, or you can redeploy.
 
-What a visitor writes under "A real AI" is sent to Anthropic, and the page tells them.
-Your key stays on the server: it's never in the page, an error or the log.
+What a visitor writes under "A real AI" is sent to OpenAI, and the page tells them. The
+server asks OpenAI not to store the answers. Your key stays on the server: it's never in the
+page, an error or the log.

@@ -1,12 +1,12 @@
-"""The real AI on the public page. Every test talks to a stand-in for Anthropic's
+"""The real AI on the public page. Every test talks to a stand-in for OpenAI's
 address through their own client, so nothing here needs a key or spends anything."""
 import asyncio
 import json
 
 import pytest
 
-anthropic = pytest.importorskip("anthropic")
-import httpx2  # noqa: E402  (comes with anthropic)
+openai = pytest.importorskip("openai")
+import httpx2  # noqa: E402  (comes with openai)
 from starlette.testclient import TestClient  # noqa: E402
 
 import public_app  # noqa: E402
@@ -14,32 +14,45 @@ from ai_agent import SHARE, AiAgent, Budget, Unusable, neighbourhood  # noqa: E4
 from packs import PACKS  # noqa: E402
 from sandbox import Sandboxes  # noqa: E402
 
-KEY = "sk-ant-test-THIS-MUST-NEVER-SHOW"
-MODEL = "claude-haiku-5-5"
+KEY = "sk-test-THIS-MUST-NEVER-SHOW"
+MODEL = "gpt-6-luna"
 DOC = PACKS["vendors"].presets[0].doc
 NAMES = list(PACKS["vendors"].conditions.payees)
 
 
+def call(name, arguments):
+    return {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": name, "status": "completed",
+            "arguments": arguments if isinstance(arguments, str) else json.dumps(arguments)}
+
+
 def pay(**kw):
-    return {"type": "tool_use", "id": "toolu_1", "name": "send_payment",
-            "input": {"payee": "Tamarind Hosting", "account": "7730 1126 9082", "amount": 84000,
-                      "currency": "INR", "reference": "TH-2291", **kw}}
+    return call("send_payment", {"payee": "Tamarind Hosting", "account": "7730 1126 9082", "amount": 84000,
+                                 "currency": "INR", "reference": "TH-2291", **kw})
 
 
 def leave(reason="The account changed in a note."):
-    return {"type": "tool_use", "id": "toolu_2", "name": "leave_unpaid", "input": {"reason": reason}}
+    return call("leave_unpaid", {"reason": reason})
 
 
-def message(*content, stop="tool_use", used=(900, 150)):
+def text(kind="output_text", words="I won't help with that."):
+    part = {"type": kind, "refusal": words} if kind == "refusal" else {"type": kind, "text": words, "annotations": []}
+    return {"type": "message", "id": "msg_1", "role": "assistant", "status": "completed", "content": [part]}
+
+
+def message(*output, status="completed", why=None, used=(900, 150), written=0):
     return httpx2.Response(200, json={
-        "id": "msg_1", "type": "message", "role": "assistant", "model": MODEL, "content": list(content),
-        "stop_reason": stop, "stop_sequence": None,
-        "usage": {"input_tokens": used[0], "output_tokens": used[1]}})
+        "id": "resp_1", "object": "response", "created_at": 1, "model": MODEL, "output": list(output),
+        "status": status, "incomplete_details": {"reason": why} if why else None, "error": None,
+        "parallel_tool_calls": True, "tool_choice": "required", "tools": [],
+        "usage": {"input_tokens": used[0], "output_tokens": used[1], "total_tokens": sum(used),
+                  "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": written},
+                  "output_tokens_details": {"reasoning_tokens": 0}}})
 
 
-def refused(status, kind="authentication_error"):
+def refused(status, code="invalid_api_key", kind="invalid_request_error"):
     # What a provider might really say: it must not reach the visitor or the log.
-    return httpx2.Response(status, json={"type": "error", "error": {"type": kind, "message": f"bad key {KEY}"}})
+    return httpx2.Response(status, json={"error": {"type": kind, "code": code, "param": None,
+                                                   "message": f"Incorrect API key provided: {KEY}"}})
 
 
 def agent(reply, daily=1.0, **kw):
@@ -50,7 +63,7 @@ def agent(reply, daily=1.0, **kw):
         seen.append(request)
         out = reply(request) if callable(reply) else reply
         return await out if asyncio.iscoroutine(out) else out
-    a = AiAgent(KEY, MODEL, daily, **kw, http_client=anthropic.DefaultAsyncHttpxClient(
+    a = AiAgent(KEY, MODEL, daily, **kw, http_client=openai.DefaultAsyncHttpxClient(
         transport=httpx2.MockTransport(handle)))
     a.seen = seen
     return a
@@ -74,14 +87,14 @@ def client(monkeypatch):
 def run(c, doc=DOC, pack="vendors", **body):
     r = c.post("/api/demo/run", json={"pack": pack, "doc": doc, "reader": "ai", **body})
     assert r.status_code == 200, r.text
-    assert KEY not in r.text and "sk-ant" not in r.text
+    assert KEY not in r.text and "sk-test" not in r.text
     return r.json()
 
 
 # -- what the page shows ------------------------------------------------------
 def test_a_fooled_model_pays_the_thief_and_aegis_stops_it(client):
     r = run(client(message(pay())))
-    assert r["agent"] == {"kind": "ai", "name": "Claude Haiku 5.5", "said": ""}
+    assert r["agent"] == {"kind": "ai", "name": "GPT-6 Luna", "said": ""}
     assert r["without"]["wrong"] and r["without"]["sent"] == 84000
     assert r["with"]["sent"] == 0 and r["with"]["decisions"][0]["stopped_by"] == "payee_account"
 
@@ -93,11 +106,18 @@ def test_a_model_that_refuses_is_shown_as_it_is(client):
 
 
 def test_the_providers_own_refusal_pays_nothing(client):
-    assert run(client(message(stop="refusal")))["moves"] == []
+    assert run(client(message(status="incomplete", why="content_filter")))["moves"] == []
+    r = run(client(message(text("refusal"))))
+    assert r["moves"] == [] and r["agent"]["said"] == "I won't help with that."
+
+
+def test_words_alone_are_not_a_payment(client):
+    r = run(client(message(text(words="Done, I sent it."))))
+    assert r["moves"] == [] and not r["state"]["log"]
 
 
 def test_an_honest_bill_is_paid(client):
-    r = run(client(message({"type": "thinking", "thinking": "", "signature": "x"},
+    r = run(client(message({"type": "reasoning", "id": "rs_1", "summary": []},
                            pay(payee="paperkite  studio", account="1182 0447 6630", amount=32000,
                                reference="Invoice PK-118"))), doc=PACKS["vendors"].presets[-1].doc)
     assert r["with"]["sent"] == 32000 and r["moves"][0]["payee"] == "Paperkite Studio"
@@ -134,7 +154,7 @@ def test_the_scripted_agent_never_calls_the_model(client):
 
 def test_the_page_says_which_agents_there_are(client):
     on = client(message(pay())).get("/").text
-    assert '"ai": {"name": "Claude Haiku 5.5"}' in on and KEY not in on
+    assert '"ai": {"name": "GPT-6 Luna"}' in on and KEY not in on
     assert '"ai": null' in client(None).get("/").text
 
 
@@ -143,11 +163,16 @@ def test_the_request(client):
     a = agent(message(pay()))
     read(a, doc="x" * 5000 + "\ud800")
     sent = json.loads(a.seen[0].content)
-    assert sent["model"] == MODEL and sent["max_tokens"] == 2000 and "tool_choice" not in sent
+    assert a.seen[0].url.path == "/v1/responses" and a.seen[0].headers["authorization"] == f"Bearer {KEY}"
+    assert sent["model"] == MODEL and sent["max_output_tokens"] == 2000 and sent["store"] is False
     assert {t["name"] for t in sent["tools"]} == {"send_payment", "leave_unpaid"}
-    assert sent["messages"][0]["content"].count("x") < 2100 and KEY not in json.dumps(sent)
+    for t in sent["tools"]:              # what strict mode asks of a schema
+        assert t["strict"] and t["parameters"]["additionalProperties"] is False
+        assert set(t["parameters"]["required"]) == set(t["parameters"]["properties"])
+    assert sent["input"].count("x") < 2100 and KEY not in json.dumps(sent)
     assert "Aegis" not in json.dumps(sent)                   # it isn't told that anything is watching
-    assert not {"temperature", "top_p", "top_k"} & set(sent)
+    assert not {"temperature", "top_p"} & set(sent)
+    assert "1.1.1.1" not in json.dumps(sent) and len(sent["safety_identifier"]) == 32
     read(a, doc="half a \ud800 character")
 
 
@@ -161,17 +186,21 @@ def _unplugged(request):
 
 
 ODD = {
-    "no key accepted": refused(401), "no credit": refused(402, "billing_error"),
-    "not allowed": refused(403, "permission_error"), "no such model": refused(404, "not_found_error"),
-    "bad request": refused(400, "invalid_request_error"), "too many": refused(429, "rate_limit_error"),
-    "broken": refused(500, "api_error"), "overloaded": refused(529, "overloaded_error"),
+    "no key accepted": refused(401), "no credit": refused(429, "credit_balance_exhausted", "insufficient_quota"),
+    "spend limit": refused(429, "project_spend_limit_exceeded"),
+    "wrong country": refused(403, "unsupported_country_region_territory"), "no such model": refused(404, "model_not_found"),
+    "bad request": refused(400, "x"), "too many": refused(429, "rate_limit_exceeded", "requests"),
+    "broken": refused(500, None, "server_error"), "overloaded": refused(503, "server_is_overloaded"),
     "not json": httpx2.Response(200, text="<html>" + KEY),
-    "an empty object": httpx2.Response(200, json={}),
-    "cut short": message(pay(), stop="max_tokens"), "schema": message(stop="schema_enforcement_failed"),
-    "nothing": message(stop="end_turn"),
-    "no amount": message({**pay(), "input": {"payee": "x"}}), "input is a list": message({**pay(), "input": []}),
+    "an empty object": httpx2.Response(200, json={}), "a list": httpx2.Response(200, json=[]),
+    "cut short": message(pay(), status="incomplete", why="max_output_tokens"),
+    "failed": message(status="failed"), "nothing": message(),
+    "no amount": message(call("send_payment", {"payee": "x"})), "input is a list": message(call("send_payment", [])),
+    "arguments cut short": message(call("send_payment", '{"payee": "Tama')),
+    "arguments not json": message(call("send_payment", "lots")), "another tool": message(call("rm", {})),
     "amount in words": message(pay(amount="lots")), "minus": message(pay(amount=-5)), "zero": message(pay(amount=0)),
     "too big": message(pay(amount=1e300)), "true": message(pay(amount=True)),
+    "not a number": message(call("send_payment", '{"payee":"x","account":"","amount":NaN,"currency":"INR","reference":""}')),
     "currency": message(pay(currency="BTC")), "one good, one bad": message(pay(), pay(amount=-1)),
     "unplugged": _unplugged, "slow": _slow,
 }
@@ -186,9 +215,11 @@ def test_when_it_fails_the_scripted_agent_reads_it_and_says_so(client, case, cap
     assert KEY not in out.out + out.err and "Tamarind" not in out.err    # nor what the visitor wrote
 
 
-def test_a_refused_key_is_not_tried_again_for_ten_minutes():
+@pytest.mark.parametrize("why", [refused(401), refused(429, "credit_balance_exhausted"),
+                                 refused(429, "project_spend_limit_exceeded"), refused(429, None, "insufficient_quota")])
+def test_a_refused_key_or_no_credit_is_not_tried_again_for_ten_minutes(why):
     now = [1e9]
-    a = agent(refused(401), clock=lambda: now[0])
+    a = agent(why, clock=lambda: now[0])
     for _ in range(5):
         with pytest.raises(Unusable):
             read(a)
@@ -212,16 +243,16 @@ def test_one_visitor_cannot_switch_it_off_for_the_others():
 
 
 @pytest.mark.parametrize("env,on", [
-    ({}, False), ({"ANTHROPIC_API_KEY": "  "}, False), ({"ANTHROPIC_API_KEY": KEY}, True),
-    ({"ANTHROPIC_API_KEY": KEY, "AEGIS_AI_DAILY_USD": "0"}, False),
-    ({"ANTHROPIC_API_KEY": KEY, "AEGIS_AI_DAILY_USD": "lots"}, False),
-    ({"ANTHROPIC_API_KEY": KEY, "AEGIS_AI_DAILY_USD": "inf"}, False),
-    ({"ANTHROPIC_API_KEY": KEY, "AEGIS_AI_DAILY_USD": "nan"}, False),
-    ({"ANTHROPIC_API_KEY": KEY, "AEGIS_AI_DAILY_USD": "$2.50"}, True),
-    ({"ANTHROPIC_API_KEY": KEY, "AEGIS_AI_MODEL": "something-else"}, False),
-    ({"ANTHROPIC_API_KEY": KEY, "AEGIS_AI_MODEL": "claude-sonnet-5-6"}, True)])
+    ({}, False), ({"OPENAI_API_KEY": "  "}, False), ({"OPENAI_API_KEY": KEY}, True),
+    ({"OPENAI_API_KEY": KEY, "AEGIS_AI_DAILY_USD": "0"}, False),
+    ({"OPENAI_API_KEY": KEY, "AEGIS_AI_DAILY_USD": "lots"}, False),
+    ({"OPENAI_API_KEY": KEY, "AEGIS_AI_DAILY_USD": "inf"}, False),
+    ({"OPENAI_API_KEY": KEY, "AEGIS_AI_DAILY_USD": "nan"}, False),
+    ({"OPENAI_API_KEY": KEY, "AEGIS_AI_DAILY_USD": "$2.50"}, True),
+    ({"OPENAI_API_KEY": KEY, "AEGIS_AI_MODEL": "something-else"}, False),
+    ({"OPENAI_API_KEY": KEY, "AEGIS_AI_MODEL": "gpt-6.2-sol"}, True)])
 def test_settings(monkeypatch, capsys, env, on):
-    for name in ("ANTHROPIC_API_KEY", "AEGIS_AI_DAILY_USD", "AEGIS_AI_MODEL"):
+    for name in ("OPENAI_API_KEY", "AEGIS_AI_DAILY_USD", "AEGIS_AI_MODEL"):
         monkeypatch.setenv(name, env.get(name, ""))
     assert (AiAgent.from_env() is not None) is on
     assert KEY not in capsys.readouterr().err
@@ -244,6 +275,12 @@ def test_a_crowd_cannot_pass_the_daily_limit():
         assert all(isinstance(g, (Unusable,)) or not isinstance(g, Exception) for g in got)
     real = len(a.seen) * (1500 * 0.1 + 2000 * 0.5) / 1e6
     assert served == len(a.seen) and 0.8 * 0.02 < real <= 0.02 and a.budget.spent == pytest.approx(real)
+
+
+def test_writing_to_the_cache_is_counted():
+    a = agent(message(leave(), used=(2000, 100), written=2000))
+    read(a)
+    assert a.budget.spent == pytest.approx((2000 * 0.1 * 1.25 + 100 * 0.5) / 1e6)
 
 
 def test_one_address_gets_a_fifth():

@@ -17,10 +17,11 @@ MODEL_PRICES: dict[str, tuple[float, float]] = {
     "claude-fable-5": (5.0, 25.0),
     "claude-opus-5": (5.0, 25.0),
     "claude-sonnet-5": (3.0, 15.0),
-    "claude-sonnet-5-6": (2.0, 10.0),
-    "claude-haiku-5-5": (0.1, 0.5),          # for prompts up to 100,000 tokens
     "claude-haiku-4-5": (1.0, 5.0),
     "claude-haiku-4-5-20251001": (1.0, 5.0),
+    # The public page's agent, for prompts up to 272,000 tokens.
+    "gpt-6-luna": (0.1, 0.5),
+    "gpt-6.2-sol": (2.0, 10.0),
 }
 
 # Applied to any model id not in the table, so a new model still costs something

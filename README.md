@@ -27,7 +27,7 @@ believe everything it reads, on purpose: the checks have to hold when the model 
 fooled.
 
 A real AI can read what visitors write as well. Install `requirements-ai.txt` instead,
-set `ANTHROPIC_API_KEY`, and "Your turn" gets a switch between Claude Haiku 5.5 and the
+set `OPENAI_API_KEY`, and "Your turn" gets a switch between GPT-6 Luna and the
 scripted agent. The model may refuse a trap, and the page shows it when it does. It stops
 at `AEGIS_AI_DAILY_USD` a day (default 1), and the scripted agent takes over and says so.
 Aegis itself never asks a model anything.

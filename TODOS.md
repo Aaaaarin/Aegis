@@ -26,7 +26,7 @@ Everything below this line is deferred behind that build.
 ### Live LLM agent with a real prompt injection
 
 **Built, 31 December 2026, not yet run with a real key.** On the public page a visitor can
-have Claude read a poisoned document, with a `send_payment` tool and a scripted agent as
+have an OpenAI model read a poisoned document, with a `send_payment` tool and a scripted agent as
 the fallback (`backend/ai_agent.py`). It has been tested against a stand-in for the API
 only. How often the model is fooled is unknown until it runs with a key.
 

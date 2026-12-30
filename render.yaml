@@ -25,7 +25,7 @@ services:
     envVars:
       - key: AEGIS_TRUST_PROXY
         value: "1"
-      - key: ANTHROPIC_API_KEY       # optional: a real AI reads what visitors write
+      - key: OPENAI_API_KEY          # optional: a real AI reads what visitors write
         sync: false
       - key: AEGIS_AI_DAILY_USD      # the most it may spend in a day
         value: "1"
